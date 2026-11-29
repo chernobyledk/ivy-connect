@@ -7,7 +7,8 @@ using System.Windows.Forms;
 
 internal static class LabEntry
 {
-    internal const string InstanceName = @"Local\QQPrivateApp.Phase3.Control";
+    internal static readonly string InstanceName = @"Local\IvyConnect.DesktopCopy." +
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(AppContext.BaseDirectory.ToUpperInvariant())));
 
     [STAThread]
     private static int Main()
@@ -53,7 +54,15 @@ internal static class LabData
 {
     internal static string Profile
     {
-        get { return PrivateProfile.Folder(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "phase3"); }
+        get
+        {
+            var data = Path.Combine(AppContext.BaseDirectory, "data");
+            var profile = Path.Combine(data, "profile");
+            foreach (var path in new[] { AppContext.BaseDirectory, data, profile })
+                if (Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("The desktop copy profile must stay inside its own folder.");
+            return profile;
+        }
     }
 
     private static readonly string[] ProtectedFiles = {
@@ -69,7 +78,7 @@ internal static class LabData
     internal static void BackupBeforeFirstRun(string folder)
     {
         var parent = Directory.GetParent(folder).FullName;
-        var completed = Path.Combine(parent, "备份", "首次使用-v1.0.0");
+        var completed = Path.Combine(parent, "备份", "首次使用-v" + Application.ProductVersion);
         if (File.Exists(Path.Combine(completed, "备份完成.txt"))) return;
         if (!Array.Exists(ProtectedFiles, file => File.Exists(Path.Combine(folder, file)))) return;
         if (Directory.Exists(completed)) throw new IOException("Incomplete backup requires review");

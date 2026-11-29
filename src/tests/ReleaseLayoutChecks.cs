@@ -36,6 +36,29 @@ internal static class ReleaseLayoutChecks
                 control.Show();
                 Application.DoEvents();
                 Capture(control, Path.Combine(output, prior ? "01_稳定版主界面.png" : "03_实验版主界面.png"));
+                if (!prior)
+                {
+                    var allButtons = All(control).OfType<Button>().ToArray();
+                    Assert(allButtons.Where(b => new[] { "开始回复", "停止", "连接 QQ", "机械核验（验证码）", "手工核验（用户确认）", "开发者模式" }.Contains(b.Text))
+                        .All(b => Inside(control, b) && b.Parent.ClientRectangle.Contains(b.Bounds)),
+                        "start, stop, window selection, manual mode and diagnostics fit at startup");
+                    var launch = allButtons.Single(b => b.Text == "开发者模式");
+                    launch.PerformClick();
+                    var diagnostics = All(control).OfType<DeveloperPanel>().Single();
+                    Assert(diagnostics.Visible && !diagnostics.TryUnlock("111111") && diagnostics.TryUnlock("123456"), "developer drawer validates the access code");
+                    Assert(All(diagnostics).OfType<TabControl>().Single().TabPages.Count == 3, "three developer groups");
+                    var info = new QqCompatibilityLaunch.ProcessInfo(1, DateTime.Now, "QQ.exe", false, 0);
+                    Assert(QqCompatibilityLaunch.Evaluate(info, false) == QqCompatibilityLaunch.Readiness.NeedsRestart &&
+                        QqCompatibilityLaunch.Evaluate(info, true) == QqCompatibilityLaunch.Readiness.Ready &&
+                        QqCompatibilityLaunch.Evaluate(null, true) == QqCompatibilityLaunch.Readiness.Unverified &&
+                        QqCompatibilityLaunch.Evaluate(info with { HasParameter = null }, false) == QqCompatibilityLaunch.Readiness.Unverified &&
+                        QqCompatibilityLaunch.Evaluate(info with { HasParameter = true }, false) == QqCompatibilityLaunch.Readiness.Ready,
+                        "restart, unknown compatibility and ready are independent assessments");
+                    Application.DoEvents();
+                    Capture(control, Path.Combine(output, "07_开发诊断.png"));
+                    launch.PerformClick();
+                    Assert(!diagnostics.Visible && !diagnostics.IsUnlocked, "closing drawer returns to main view and locks diagnostics");
+                }
                 settings.Show(control);
                 Application.DoEvents();
                 Capture(settings, Path.Combine(output, prior ? "02_稳定版模型设置.png" : "04_实验版模型设置.png"));
@@ -113,7 +136,10 @@ internal static class ReleaseLayoutChecks
             if (current != null) visited.Add(current);
         }
         Assert(visited.Contains(model) && visited.Contains(go) &&
-            visited.OfType<TextBox>().Count() >= 4, "keyboard Tab reaches settings, account inputs and start");
+            buttons.Where(b => b.Text == "连接 QQ" || b.Text == "手工核验（用户确认）" || b.Text == "机械核验（验证码）")
+                .All(b => visited.Contains(b)), "keyboard Tab reaches both verification modes, QQ setup and start");
+        Assert(All(main).OfType<TextBox>().Count(t => t.Visible && t.AccessibleName?.Contains(" QQ 号") == true) == 0,
+            "mechanical account inputs are hidden at startup");
         Console.WriteLine("INFO physical monitor scale=" + (dpi * 100 / 96) +
             "%; other candidate viewport sizes do not change Windows DPI");
     }

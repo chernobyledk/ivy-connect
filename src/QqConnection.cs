@@ -129,9 +129,9 @@ internal static class QqConnection
         return target.Hwnd.ToInt64();
     }
 
-    internal static QqCandidate[] Collect(PrivateBindingProof prior, Action guard, Action<string> log)
+    internal static QqCandidate[] Collect(PrivateBindingProof prior, Action guard, Action<string> log, bool includeHidden = false)
     {
-        var targets = Target.List(true).Where(t => Native.Visible(t.Hwnd) ||
+        var targets = Target.List(true).Where(t => includeHidden || Native.Visible(t.Hwnd) ||
             (prior != null && t.Hwnd.ToInt64() == prior.Window)).ToArray();
         if (prior != null)
         {
@@ -177,7 +177,7 @@ internal static class QqConnection
                     if (row.HeaderProof == prior.HeaderProof && row.LoginProof == prior.LoginProof && !String.IsNullOrEmpty(prior.ChallengeAnchor))
                     {
                         row.ConversationProof = ui.SelectedConversationProof();
-                        if (String.IsNullOrEmpty(prior.ConversationProof))
+                        if (String.IsNullOrEmpty(prior.ConversationProof) || row.ConversationProof != prior.ConversationProof)
                             row.AnchorMatches = ui.ReplyRows().Count(r => r.Own == false && MessageSnapshot.Hash(r.Anchor) == prior.ChallengeAnchor) == 1;
                     }
                 }
@@ -206,7 +206,7 @@ internal static class QqConnection
             SameProcess(prior.Epoch, row.Epoch) && row.Login == prior.BotDisplay && row.Chat == prior.PeerDisplay &&
             !String.IsNullOrEmpty(prior.LoginProof) && row.LoginProof == prior.LoginProof &&
             !String.IsNullOrEmpty(prior.HeaderProof) && row.HeaderProof == prior.HeaderProof &&
-            (String.IsNullOrEmpty(prior.ConversationProof) ? row.AnchorMatches : row.ConversationProof == prior.ConversationProof);
+            (row.AnchorMatches || !String.IsNullOrEmpty(prior.ConversationProof) && row.ConversationProof == prior.ConversationProof);
     }
 
     internal static QqConnectionResult Resolve(PrivateBindingProof prior, QqCandidate[] rows, bool receiptOnly = false)
@@ -226,10 +226,9 @@ internal static class QqConnection
             var match = proven[0];
             if (match.NetworkWarning) return new QqConnectionResult(QqConnectState.Reconnecting, "QQ 显示断线或正在重连。网络恢复后再重试。", rows);
             if (!receiptOnly && !match.EditorReady) return new QqConnectionResult(QqConnectState.Unreadable, "已识别原私聊，输入框或发送按钮暂不可用。", rows);
-            if (!receiptOnly && match.HasDraft) return new QqConnectionResult(QqConnectState.Draft, "原私聊内有草稿。请先由本人处理草稿，再开始回复。", rows);
             var hwnd = match.Window;
             var sameWindow = prior.Window == hwnd && prior.Epoch == match.Epoch;
-            if (sameWindow && (receiptOnly || prior.ConversationProof == match.ConversationProof))
+            if (sameWindow)
                 return new QqConnectionResult(QqConnectState.Ready, "已找到并核验原私聊。", rows, prior);
             return new QqConnectionResult(QqConnectState.Ready, "已重新定位原私聊。", rows, new PrivateBindingProof {
                 BotQq = prior.BotQq, PeerQq = prior.PeerQq, BotDisplay = prior.BotDisplay, PeerDisplay = prior.PeerDisplay,

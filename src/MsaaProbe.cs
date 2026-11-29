@@ -14,41 +14,57 @@ internal static class MsaaProbe
         [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible,
         [MarshalAs(UnmanagedType.Struct)] out object child);
 
-    internal static IAccessible FindMappedEditor(Target target, Controls ui, Action<string> structuralLog = null)
+    internal static IAccessible FindMappedEditor(Target target, Controls ui, Action<string> structuralLog = null, Action<IntPtr> reportRenderer = null,
+        Action<int> reportDescendants = null)
     {
         if (ui.Editor == null || !ui.Editor.Current.IsEnabled) return null;
         var rect = ui.Editor.Current.BoundingRectangle;
         var candidates = new List<IAccessible>();
-        var roots = new List<IAccessible>();
+        var roots = new List<(IntPtr Hwnd, IAccessible Accessible)>();
+        var matchedRenderer = IntPtr.Zero;
+        int rendererCount = 0;
         Native.EnumChildWindows(target.Hwnd, (hwnd, data) => {
-            if (Native.Class(hwnd) != "Chrome_RenderWidgetHostHWND") return true;
+            if (Native.Class(hwnd) != RetainedRendererLocator.RendererClass) return true;
+            rendererCount++;
             var iid = Accessible;
             IAccessible root;
             if (AccessibleObjectFromWindow(hwnd, unchecked((uint)-4), ref iid, out root) != 0 || root == null)
                 return true;
-            if (structuralLog != null) roots.Add(root);
+            if (structuralLog != null) roots.Add((hwnd, root));
             try
             {
                 var node = root.accFocus as IAccessible;
                 if (node == null || !MatchesBounds(node, 0, rect)) return true;
                 var state = node.get_accState(0);
                 if (state is int && (((int)state & 0x41) == 0) && node.get_accValue(0) != null)
+                {
                     candidates.Add(node);
+                    matchedRenderer = hwnd;
+                }
             }
             catch (COMException) { }
             return true;
         }, IntPtr.Zero);
+        reportDescendants?.Invoke(rendererCount);
         if (candidates.Count == 1)
         {
             if (structuralLog != null) structuralLog("MSAA editor source=renderer-retained-focus");
+            reportRenderer?.Invoke(matchedRenderer);
             return candidates[0];
         }
         if (candidates.Count != 0 || structuralLog == null) return null;
         var remaining = 4000;
-        foreach (var root in roots) FindInRenderer(root, rect, candidates, 0, ref remaining);
+        foreach (var root in roots)
+        {
+            int before = candidates.Count;
+            FindInRenderer(root.Accessible, rect, candidates, 0, ref remaining);
+            if (candidates.Count != before) matchedRenderer = root.Hwnd;
+        }
         structuralLog("MSAA editor source=renderer-tree exact-editable-matches=" + candidates.Count +
             " enumeration-complete=" + (remaining > 0));
-        return remaining > 0 && candidates.Count == 1 ? candidates[0] : null;
+        if (remaining <= 0 || candidates.Count != 1) return null;
+        reportRenderer?.Invoke(matchedRenderer);
+        return candidates[0];
     }
     private static void FindInRenderer(IAccessible node, System.Windows.Rect rect,
         List<IAccessible> matches, int depth, ref int remaining)

@@ -25,13 +25,13 @@ internal sealed class Controls
         object value;
         return el != null && el.TryGetCurrentPattern(pattern, out value) ? value as T : null;
     }
-    internal static Controls Scan(Target target, bool fast = false)
+    internal static Controls Scan(Target target, bool fast = false, bool receiveOnly = false)
     {
         if (!target.SameWindow()) throw new InvalidOperationException("目标窗口失效");
-        var best = Discover(AutomationElement.FromHandle(target.Hwnd), "HWND", fast);
+        var best = Discover(AutomationElement.FromHandle(target.Hwnd), "HWND", fast, receiveOnly);
         // Some QQ builds expose the Chromium tree only from the renderer HWND.
         if (best.Header != null && best.HasMessageArea &&
-            (fast ? best.Button != null && best.Editor != null && best.History != null && best.Bubbles.Count != 0 :
+            (receiveOnly ? best.History != null : fast ? best.Button != null && best.Editor != null && best.History != null && best.Bubbles.Count != 0 :
                 best.Value != null)) return best;
         var renderers = new List<IntPtr>();
         Native.EnumChildWindows(target.Hwnd, (h, d) => {
@@ -40,7 +40,7 @@ internal sealed class Controls
         }, IntPtr.Zero);
         foreach (var hwnd in renderers)
         {
-            var alternate = Discover(AutomationElement.FromHandle(hwnd), "renderer", fast);
+            var alternate = Discover(AutomationElement.FromHandle(hwnd), "renderer", fast, receiveOnly);
             if (alternate.Score > best.Score) best = alternate;
         }
         return best;
@@ -83,7 +83,7 @@ internal sealed class Controls
         batch.Add(AutomationElement.AutomationIdProperty);
         using (batch.Activate()) return Nodes(root, TreeScope.Descendants, Condition.TrueCondition);
     }
-    private static Controls Discover(AutomationElement root, string source, bool fast)
+    private static Controls Discover(AutomationElement root, string source, bool fast, bool receiveOnly)
     {
         var elements = WithStructure(root, fast);
         Func<AutomationElement, string> classes = e => fast ? e.Cached.ClassName : e.Current.ClassName;
@@ -94,7 +94,7 @@ internal sealed class Controls
             hasClass(e, "recent-contact-item--selected")));
         result.Editor = Unique(elements.Where(e => hasClass(e, "qq-msg-editor")));
         result.EditorContainer = result.Editor;
-        if (result.Editor == null)
+        if (!receiveOnly && result.Editor == null)
         {
             var input = Unique(elements.Where(e => hasClass(e, "msg-input")));
             if (input != null)
@@ -106,16 +106,17 @@ internal sealed class Controls
                     Unique(rawEdits) ?? input;
             }
         }
-        if (result.Editor != null && result.Value == null)
+        if (!receiveOnly && result.Editor != null && result.Value == null)
         {
             var editable = RawDescendants(result.Editor, 4).Take(100).Where(e =>
                 e.Current.IsKeyboardFocusable &&
                 (Pattern<ValuePattern>(e, ValuePattern.Pattern) != null || Pattern<TextPattern>(e, TextPattern.Pattern) != null));
             result.Editor = Unique(editable) ?? result.Editor;
         }
-        result.Button = Unique(Nodes(root, TreeScope.Descendants, new AndCondition(
-            Is(AutomationElement.ControlTypeProperty, ControlType.Button),
-            new OrCondition(Is(AutomationElement.NameProperty, "发送"), Is(AutomationElement.NameProperty, "Send")))));
+        if (!receiveOnly)
+            result.Button = Unique(Nodes(root, TreeScope.Descendants, new AndCondition(
+                Is(AutomationElement.ControlTypeProperty, ControlType.Button),
+                new OrCondition(Is(AutomationElement.NameProperty, "发送"), Is(AutomationElement.NameProperty, "Send")))));
         result.History = Unique(elements.Where(e =>
             (fast ? e.Cached.AutomationId : e.Current.AutomationId) == "ml-root" ||
             hasClass(e, "ml-root") || hasClass(e, "message-list")));

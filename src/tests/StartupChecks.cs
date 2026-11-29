@@ -48,7 +48,7 @@ internal static class StartupChecks
             Assert(QqConnection.Resolve(Prior, new[] { window }).State == QqConnectState.Minimized, "taskbar minimized rejected");
             window = Candidate();
             window.HasDraft = true;
-            Assert(QqConnection.Resolve(Prior, new[] { window }).State == QqConnectState.Draft, "manual draft blocks start");
+            Assert(QqConnection.Resolve(Prior, new[] { window }).State == QqConnectState.Ready, "existing draft does not invalidate a verified connection");
             Assert(QqConnection.Resolve(null, new[] { new QqCandidate { LoginPrompt = true } }).State == QqConnectState.NeedsLogin,
                 "recognized QQ login prompt leads to login guidance");
             Assert(QqConnection.Resolve(null, new[] { Candidate() }).State == QqConnectState.NeedsVerification, "first connection requires operator verification");

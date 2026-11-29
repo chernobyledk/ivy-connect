@@ -81,11 +81,16 @@ internal static class ReceiptReview
     }
 
     internal static bool Find(PrivateStore store, IPrivateTransport wire, PrivateEvent item, CancellationToken cancel,
-        int timeout, Action<string> progress, out string reason)
+        int timeout, Action<string> progress, out string reason, string manualRoute = null)
     {
         var proof = store.State.Binding;
         reason = "提交时的窗口代际或绑定已变化，请用对端收件证据核对";
-        if (proof == null || item.BotQq != proof.BotQq || item.PeerQq != proof.PeerQq || proof.Epoch != wire.Epoch ||
+        if (manualRoute != null)
+        {
+            if (proof != null || item.BotQq != null || item.PeerQq != null || item.BindingVersion != manualRoute ||
+                item.Submission == null || item.Submission.Epoch != wire.Epoch) return false;
+        }
+        else if (proof == null || item.BotQq != proof.BotQq || item.PeerQq != proof.PeerQq || proof.Epoch != wire.Epoch ||
             (item.BindingVersion != null && item.BindingVersion != proof.RouteStamp()) ||
             (item.Submission != null && item.Submission.Epoch != wire.Epoch)) return false;
 
@@ -102,12 +107,16 @@ internal static class ReceiptReview
                 var current = observer == null ? wire.Read() : observer.ReadAfterSubmit(out empty);
                 if (item.Submission != null)
                 {
-                    if (Match(item, current, DateTimeOffset.UtcNow, !String.IsNullOrEmpty(proof.ConversationProof), out reason)) return true;
+                    if (Match(item, current, DateTimeOffset.UtcNow, !String.IsNullOrEmpty(proof?.ConversationProof), out reason)) return true;
                 }
                 else if (LegacyTagMatches(store, wire, item, current)) { reason = "legacy-unique-tag-and-incoming"; return true; }
                 else { reason = "旧版任务没有保存发送前证据，且没有可核对的专用标记。请查看对方收件"; return false; }
             }
-            catch (InvalidOperationException) { reason = "QQ 界面暂不可读或当前窗口身份不符，请打开原私聊后再次核查"; }
+            catch (InvalidOperationException ex) when (manualRoute == null || !(ex is PrivateRouteLostException))
+            {
+                reason = manualRoute == null ? "QQ 界面暂不可读或当前窗口身份不符，请打开原私聊后再次核查" :
+                    "所选 QQ 窗口暂不可读，请保留待确认记录。";
+            }
         } while (watch.ElapsedMilliseconds < timeout && scans < 12 && !cancel.WaitHandle.WaitOne(260));
         cancel.ThrowIfCancellationRequested();
         return false;

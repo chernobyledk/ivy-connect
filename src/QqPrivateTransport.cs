@@ -11,12 +11,18 @@ using System.Windows.Automation;
 internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTransport, IDisposable
 {
     private readonly Target target;
-    private readonly Binding binding;
     private readonly PrivateBindingProof proof;
+    private readonly ManualPrivateRoute manual;
     private readonly Action guard;
     private readonly Action<string> log;
+    private readonly CaptureDiagnostics capture;
+    private readonly RetainedRendererLocator rendererLocator;
     private readonly Mutex windowLease;
-    private readonly VerifiedChatContinuity continuity = new VerifiedChatContinuity();
+    private bool lastCaptureHadRows;
+    private string lastDiagnosticLayout;
+    private ManualConversation manualLive;
+    private ReplyRow[] lastRouteRows;
+    private string lastRightHistory;
 
     internal static string EpochOf(Target target)
     {
@@ -24,16 +30,32 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
     }
     public string Epoch { get { return EpochOf(target); } }
 
-    internal QqPrivateTransport(PrivateBindingProof proof, Action guard, Action<string> log, bool receiptOnly = false)
+    internal QqPrivateTransport(PrivateBindingProof proof, Action guard, Action<string> log, bool receiptOnly = false,
+        CaptureDiagnostics capture = null, RetainedRendererLocator rendererLocator = null)
+        : this(VerifiedTarget(proof), proof, null, guard, log, receiptOnly, capture, rendererLocator) { }
+
+    internal QqPrivateTransport(ManualPrivateRoute manual, Action guard, Action<string> log,
+        CaptureDiagnostics capture = null, RetainedRendererLocator rendererLocator = null)
+        : this(manual.Target, null, manual, guard, log, false, capture, rendererLocator) { }
+
+    private QqPrivateTransport(Target target, PrivateBindingProof proof, ManualPrivateRoute manual, Action guard,
+        Action<string> log, bool receiptOnly, CaptureDiagnostics capture, RetainedRendererLocator rendererLocator)
     {
+        this.target = target;
         this.proof = proof;
+        this.manual = manual;
+        manualLive = manual?.Conversation;
+        lastRouteRows = manual?.InitialRows;
+        lastRightHistory = manual?.Conversation.History;
         this.guard = guard;
         this.log = log;
-        CheckNumbers(proof.BotQq, proof.PeerQq);
-        target = Target.FromKnownHandle(proof.Window);
-        if (Epoch != proof.Epoch) throw new PrivateRouteLostException("QQ 窗口或进程代际已变化，请重新按号核验");
+        this.capture = capture;
+        this.rendererLocator = rendererLocator;
+        if (proof != null)
+        {
+            if (Epoch != proof.Epoch) throw new PrivateRouteLostException("QQ 窗口或进程代际已变化，请重新按号核验");
+        }
         RequireWindow();
-        binding = ReadStable(() => new Binding(target, false, true));
         if (receiptOnly) ReadStable(() => BoundRows(Scan(false)));
         else Read();
         windowLease = new Mutex(false, @"Local\QQWindowLab.Continuous." + target.Hwnd.ToInt64());
@@ -43,47 +65,67 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
         if (!owns) { windowLease.Dispose(); throw new InvalidOperationException("该 QQ 窗口已有另一个收发进程"); }
     }
 
-    private Controls Scan(bool needEditor = true)
+    private Controls Scan(bool needEditor = true, bool receiveOnly = false)
     {
         guard();
         RequireWindow();
-        var ui = Controls.Scan(target, true);
-        RequireLiveIdentity(ui);
+        var ui = Controls.Scan(target, true, receiveOnly);
+        if (!ui.HasMessageArea || String.IsNullOrEmpty(ui.ConnectionHeaderProof()))
+            throw new QqCaptureUnavailableException("uia-message-area");
+        RequireLiveRoute(ui);
         if (ui.HasVisibleConnectionWarning()) throw new InvalidOperationException("QQ 界面显示断线或重新连接");
-        if (!ui.HasMessageArea || (needEditor && (ui.Editor == null || !ui.Editor.Current.IsEnabled || ui.Button == null)))
-            throw new PrivateRouteLostException("QQ 消息或编辑控件已失效，请重新核验");
+        if (needEditor && (ui.Editor == null || !ui.Editor.Current.IsEnabled || ui.Button == null))
+            throw new QqEditorUnavailableException("uia-editor-or-button");
         guard();
         return ui;
     }
 
     private void RequireWindow()
     {
+        if (rendererLocator?.TargetInvalidated == true)
+            throw new PrivateRouteLostException("所选 QQ 窗口已销毁或重建，请重新选择。");
+        if (manual != null) { ManualPrivateRoute.RequireWindow(target); return; }
         if (!target.SameWindow()) throw new PrivateRouteLostException("机器人 QQ 窗口已关闭或重建。请打开原私聊后重新连接");
         if (Native.IsIconic(target.Hwnd)) throw new PrivateRouteLostException("机器人 QQ 已最小化。请从任务栏恢复，然后重新连接");
         if (!Native.Visible(target.Hwnd)) throw new PrivateRouteLostException("机器人 QQ 已隐藏。请从系统托盘打开，然后重新连接");
-        if (!Native.IsWindowEnabled(target.Hwnd)) throw new PrivateRouteLostException("机器人 QQ 窗口被对话框禁用。请处理 QQ 中的提示，然后重新连接");
+        if (!Native.IsWindowEnabled(target.Hwnd)) throw new QqCaptureUnavailableException("qq-window-dialog");
     }
 
-    private void RequireLiveIdentity(Controls ui)
+    private void RequireLiveRoute(Controls ui)
     {
-        if (!binding.Matches(ui) || binding.HeaderProof != proof.HeaderProof || ui.HeaderIdentity() != proof.PeerDisplay ||
-            String.IsNullOrEmpty(proof.LoginProof) || ui.LoginEvidence(proof.BotDisplay) != proof.LoginProof ||
-            (!String.IsNullOrEmpty(proof.ConversationProof) && ui.SelectedConversationProof() != proof.ConversationProof))
-            throw new PrivateRouteLostException("登录账号或私聊界面证据变化，旧任务已停发");
+        if (manual != null)
+        {
+            var current = manual.ReadCurrent(ui);
+            bool refreshed = manualLive.RequireSame(current, log, () =>
+                VerifiedChatContinuity.HasDirectionalTailOverlap(lastRouteRows, ui.ReplyRows()));
+            if (refreshed && current.Selection != null) manualLive = current;
+            return;
+        }
+        if (ui.HeaderIdentity() != proof.PeerDisplay)
+            throw new PrivateRouteLostException("聊天对象已变化，回复已暂停。请打开原私聊或重新核验。");
+        if (String.IsNullOrEmpty(proof.LoginProof) || ui.LoginEvidence(proof.BotDisplay) != proof.LoginProof)
+            throw new PrivateRouteLostException("QQ 登录账号无法复核，回复已暂停。");
+        var header = ui.ConnectionHeaderProof();
+        var selection = ui.SelectedConversationProof();
+        if (header == proof.HeaderProof && !String.IsNullOrEmpty(proof.ConversationProof) &&
+            selection == proof.ConversationProof) return;
+        var rows = ui.ReplyRows();
+        if (header == proof.HeaderProof && !String.IsNullOrEmpty(proof.ChallengeAnchor) &&
+            rows.Count(row => row.Own == false && MessageSnapshot.Hash(row.Anchor) == proof.ChallengeAnchor) == 1) return;
+        var history = ui.HistoryLocator();
+        if (!String.IsNullOrEmpty(history) && history == lastRightHistory &&
+            VerifiedChatContinuity.HasDirectionalTailOverlap(lastRouteRows, rows)) return;
+        throw new PrivateRouteLostException("当前聊天页面尚无法与原私聊复核，回复已暂停。", canRefreshSnapshot: true);
     }
 
     private ReplyRow[] BoundRows(Controls ui)
     {
         var rows = ui.ReplyRows();
-        if (String.IsNullOrEmpty(proof.ConversationProof))
+        // Scan has already checked the route before recording the next evidence snapshot.
+        if (rows.Length != 0)
         {
-            bool continued;
-            if (!continuity.Check(proof.ChallengeAnchor, ui.HistoryLocator(), rows, out continued))
-            {
-                log("receive stopped: selected-route proof unavailable and challenge/continuous history could not be verified; rows=" + rows.Length);
-                throw new PrivateRouteLostException("当前不能通过原验证码气泡或连续消息复核会话，请重新核验");
-            }
-            if (continued) log("receive verified rolling history: original inbound challenge scrolled out; exact ordered directional overlap");
+            lastRightHistory = ui.HistoryLocator();
+            lastRouteRows = rows;
         }
         return rows;
     }
@@ -91,8 +133,17 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
     private T ReadStable<T>(Func<T> read)
     {
         try { return ReadStable(read, guard, log); }
-        catch (ElementNotAvailableException) { throw new PrivateRouteLostException("QQ 界面节点重建，有限重读后仍无法核验原会话"); }
-        catch (COMException ex) { throw new PrivateRouteLostException("QQ 无障碍读取不稳定，请重新核验，错误码 0x" + ex.HResult.ToString("X8")); }
+        catch (ElementNotAvailableException)
+        {
+            RequireWindow();
+            throw new QqCaptureUnavailableException("uia-stale-node");
+        }
+        catch (COMException ex)
+        {
+            RequireWindow();
+            log("UIA snapshot unavailable hr=0x" + ex.HResult.ToString("X8"));
+            throw new QqCaptureUnavailableException("uia-transient-com", ex);
+        }
     }
 
     private static T ReadStable<T>(Func<T> read, Action guard, Action<string> log)
@@ -101,6 +152,11 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
         {
             guard();
             try { return read(); }
+            catch (PrivateRouteLostException ex) when (ex.CanRefreshSnapshot && attempt < 2)
+            {
+                log("route snapshot read retry");
+                Thread.Sleep(250);
+            }
             catch (ElementNotAvailableException)
             {
                 if (attempt == 2) throw;
@@ -116,7 +172,55 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
         }
     }
 
-    public ReplyRow[] Read() { return ReadStable(() => BoundRows(Scan())); }
+    public ReplyRow[] Read()
+    {
+        capture?.Begin(target);
+        int raw = -1, nodes = -1, count = -1, hr = 0;
+        string result = "interrupted", source = null;
+        try
+        {
+            var rows = ReadStable(() => {
+                var ui = Scan(false, receiveOnly: true);
+                source = ui.Source;
+                if (capture != null)
+                {
+                    var layout = "source=" + source + " history-rid=" + (ui.HistoryLocator() ?? "unavailable");
+                    if (layout != lastDiagnosticLayout)
+                    {
+                        lastDiagnosticLayout = layout;
+                        log("route-layout " + layout);
+                    }
+                }
+                raw = ui.Bubbles.Count;
+                nodes = ui.NodeCount;
+                if (raw == 0 && lastCaptureHadRows) throw new QqCaptureUnavailableException("uia-empty-history");
+                return BoundRows(ui);
+            }, guard, log);
+            lastCaptureHadRows = rows.Length != 0;
+            count = rows.Length;
+            result = "ok";
+            return rows;
+        }
+        catch (ElementNotAvailableException ex)
+        {
+            RequireWindow();
+            result = "uia-stale-node";
+            hr = ex.HResult;
+            throw new QqCaptureUnavailableException(result, ex);
+        }
+        catch (COMException ex) when (ex.HResult == unchecked((int)0x80040201) ||
+            ex.HResult == unchecked((int)0x80010108) || ex.HResult == unchecked((int)0x8001010A) ||
+            ex.HResult == unchecked((int)0x80131505) || ex.HResult == unchecked((int)0x800705B4))
+        {
+            RequireWindow();
+            result = "uia-transient-com";
+            hr = ex.HResult;
+            throw new QqCaptureUnavailableException(result, ex);
+        }
+        catch (QqCaptureUnavailableException ex) { result = ex.Message; throw; }
+        catch (PrivateRouteLostException) { result = "route-lost"; throw; }
+        finally { capture?.Finish(result, raw, nodes, count, hr, source); }
+    }
 
     public ReplyRow[] ReadAfterSubmit(out bool draftEmpty)
     {
@@ -135,7 +239,43 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
 
     public void RequireReady()
     {
-        if (!ReadStable(() => Scan().EmptyDraft())) throw new InvalidOperationException("QQ 输入框有草稿或无法确认空白");
+        ReadStable(() => {
+            var scene = Scan();
+            if (rendererLocator != null && scene.EmptyDraft()) MapEditor(scene, allowFallback: false, out _);
+            return true;
+        });
+    }
+
+    private RetainedRendererLocator.SessionEvidence ReadEditorEvidence(Controls scene)
+    {
+        RequireLiveRoute(scene);
+        var evidence = RetainedRendererLocator.SessionEvidence.Read(scene);
+        // The live route check above establishes the session independently of sidebar nodes.
+        return evidence with { Header = manual?.Conversation.Header ?? proof.HeaderProof,
+            History = manual?.Conversation.History ?? evidence.History,
+            Selection = manual?.Conversation.Selection ?? proof?.ConversationProof };
+    }
+
+    private Accessibility.IAccessible MapEditor(Controls scene, bool allowFallback, out bool fallback)
+    {
+        fallback = false;
+        var renderer = IntPtr.Zero;
+        int descendants = -1;
+        var editor = MsaaProbe.FindMappedEditor(target, scene, log, hwnd => renderer = hwnd, count => descendants = count);
+        if (rendererLocator == null) return editor;
+        if (editor != null)
+        {
+            var result = rendererLocator.Remember(renderer, editor, ReadEditorEvidence(scene));
+            log("editor-map stage=locate result=" + result);
+            return editor;
+        }
+        if (!allowFallback || descendants != 0) return null;
+        var evidence = ReadEditorEvidence(scene);
+        var status = rendererLocator.TryResolve(evidence, descendants, () =>
+            ReadEditorEvidence(Scan()), log, out editor);
+        log("editor-map stage=locate result=" + status);
+        fallback = editor != null;
+        return editor;
     }
 
     void IPrivateTransport.Submit(string text, Action verifyBefore, Action<Action> commit)
@@ -146,23 +286,51 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
     public void SubmitChecked(string text, Action<ReplyRow[]> verify, Action<Action, Action> commit, Action<string> checkpoint)
     {
         var prepared = ReadStable(() => {
-            var scene = Scan();
+            var scene = Scan(false);
             var rows = BoundRows(scene);
             verify(rows);
-            RequireBackground();
-            if (!scene.EmptyDraft()) throw new InvalidOperationException("QQ 输入框有人工草稿，已暂停");
-            var nativeEditor = MsaaProbe.FindMappedEditor(target, scene, log);
-            if (nativeEditor == null) throw new InvalidOperationException("MSAA 编辑对象未可靠匹配");
+            if (scene.Editor == null || !scene.Editor.Current.IsEnabled || scene.Button == null)
+                throw new QqEditorUnavailableException("uia-editor-or-button");
+            RequireTargetReady();
+            if (!scene.EmptyDraft()) throw new QqEditorUnavailableException("qq-draft-present");
+            var nativeEditor = MapEditor(scene, allowFallback: true, out bool fallback);
+            if (nativeEditor == null) throw new QqEditorUnavailableException("msaa-editor-no-exact-match");
             // These are live reads from the scene whose native editor was just mapped.
-            RequireLiveIdentity(scene);
-            if (!scene.EmptyDraft()) throw new InvalidOperationException("写入前输入框出现草稿，已暂停");
-            return Tuple.Create(nativeEditor, rows);
+            RequireLiveRoute(scene);
+            if (!scene.EmptyDraft() || (fallback && nativeEditor.get_accValue(0) != String.Empty))
+                throw new QqEditorUnavailableException("qq-draft-present");
+            return (Editor: nativeEditor, Rows: rows, Scene: scene, Fallback: fallback);
         });
         checkpoint("identity-before-write");
-        RequireBackground();
-        verify(prepared.Item2);
+        RequireTargetReady();
+        verify(prepared.Rows);
+        var editorForWrite = prepared.Editor;
+        var writeView = prepared.Scene;
+        bool usedFallback = false;
+        if (prepared.Fallback)
+        {
+            writeView = ReadStable(() => Scan());
+            verify(BoundRows(writeView));
+            editorForWrite = MapEditor(writeView, allowFallback: true, out usedFallback);
+            if (editorForWrite == null) throw new QqEditorUnavailableException("msaa-editor-changed-before-write");
+            if (!writeView.EmptyDraft() || (usedFallback && editorForWrite.get_accValue(0) != String.Empty))
+                throw new QqEditorUnavailableException("qq-draft-present");
+        }
+        else
+        {
+            RequireLiveRoute(prepared.Scene);
+            if (!prepared.Scene.EmptyDraft()) throw new QqEditorUnavailableException("qq-draft-present");
+            verify(prepared.Rows);
+        }
+        RequireTargetReady();
         checkpoint("write-start");
-        if (MsaaProbe.PutValue(prepared.Item1, text) != 0) throw new InvalidOperationException("MSAA 写入失败，请核对草稿");
+        RequireLiveRoute(writeView);
+        if (!writeView.EmptyDraft() || (usedFallback && editorForWrite.get_accValue(0) != String.Empty))
+            throw new InvalidOperationException("写入前发现未发送内容，已保留草稿。");
+        RequireTargetReady();
+        var writeHr = MsaaProbe.PutValue(editorForWrite, text);
+        log("editor-write stage=write hr=0x" + writeHr.ToString("X8"));
+        if (writeHr != 0) throw new InvalidOperationException("MSAA 写入失败，请核对草稿");
         var expected = text.Replace("\r\n", "\n");
         for (int attempt = 0; ; attempt++)
         {
@@ -182,39 +350,37 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
             action = ReadStable(() => {
                 var current = Scan();
                 verify(BoundRows(current));
-                RequireBackground();
+               RequireTargetReady();
                 var button = current.Button;
                 var legacy = current.Legacy(button);
                 if (current.Draft() != expected || button == null || !button.Current.IsEnabled ||
                     legacy == null || legacy.CurrentRole() != 0x2b || (legacy.CurrentState() & 1) != 0 ||
                     String.IsNullOrWhiteSpace(legacy.CurrentDefaultAction()))
                     throw new InvalidOperationException("提交前草稿或发送按钮已变化，未发送");
-                RequireLiveIdentity(current);
+                RequireLiveRoute(current);
                 submissionView = current;
                 return legacy;
             });
             checkpoint("identity-before-submit");
-            RequireBackground();
+            RequireTargetReady();
         }, () => {
-            RequireBackground();
-            RequireLiveIdentity(submissionView);
+            RequireTargetReady();
+            RequireLiveRoute(submissionView);
             var hr = action.DoDefaultAction();
             log("send-return hr=0x" + hr.ToString("X8"));
         });
     }
 
-    private void RequireBackground()
+    private void RequireTargetReady()
     {
         guard();
-        if (!target.SameWindow() || !Native.Visible(target.Hwnd) || Native.IsIconic(target.Hwnd))
-            throw new PrivateRouteLostException("窗口已变化或未展开");
-        if (Native.Pid(Native.GetForegroundWindow()) == target.Pid)
-            throw new InvalidOperationException("机器人 QQ 在前台，等待人工操作结束");
+        RequireWindow();
+ 
     }
 
     internal void ClearExactTestDraft(PrivateEvent item)
     {
-        if (item.Phase != PrivatePhase.Failed || item.Detail != "blocked-before-submit" ||
+        if (proof == null || item.Phase != PrivatePhase.Failed || item.Detail != "blocked-before-submit" ||
             item.BotQq != proof.BotQq || item.PeerQq != proof.PeerQq ||
             !item.Reply.StartsWith("核心验证 ", StringComparison.Ordinal))
             throw new InvalidOperationException("非本轮已确认未提交的测试草稿");
@@ -236,6 +402,12 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
     }
 
     public void Dispose() { windowLease.ReleaseMutex(); windowLease.Dispose(); }
+
+    private static Target VerifiedTarget(PrivateBindingProof proof)
+    {
+        CheckNumbers(proof.BotQq, proof.PeerQq);
+        return Target.FromKnownHandle(proof.Window);
+    }
 
     internal static void CheckNumbers(string bot, string peer)
     {
@@ -304,10 +476,9 @@ internal sealed class QqPrivateTransport : IPrivateTransport, ICheckedPrivateTra
             if (!Native.Visible(target.Hwnd) || Native.IsIconic(target.Hwnd))
                 throw new InvalidOperationException("核验期间 QQ 窗口状态变化");
             var snapshot = ReadStable(() => {
-                var ui = binding.RequireMatch();
-                if (ui.LoginEvidence(botDisplay) != initial.Item1 || ui.HeaderIdentity() != peerDisplay ||
-                    (initial.Item3 != null && ui.SelectedConversationProof() != initial.Item3) ||
-                    ui.HasVisibleConnectionWarning() || !ui.EmptyDraft())
+                var ui = Controls.Scan(target, true);
+                if (ui.ConnectionHeaderProof() != binding.HeaderProof || ui.LoginEvidence(botDisplay) != initial.Item1 || ui.HeaderIdentity() != peerDisplay ||
+                     ui.HasVisibleConnectionWarning() || !ui.EmptyDraft())
                     throw new InvalidOperationException("核验期间账号、会话、草稿或连接状态变化");
                 return ui.ReplyRows();
             }, token.ThrowIfCancellationRequested, log);
@@ -391,9 +562,12 @@ internal sealed class VerifiedChatContinuity
         return true;
     }
 
-    private bool HasOverlap(string list, ReplyRow[] current)
+    private bool HasOverlap(string list, ReplyRow[] current) =>
+        !String.IsNullOrEmpty(list) && list == history && HasDirectionalTailOverlap(last, current);
+
+    internal static bool HasDirectionalTailOverlap(ReplyRow[] last, ReplyRow[] current)
     {
-        if (String.IsNullOrEmpty(list) || list != history || last == null || last.Length < 3 ||
+        if (last == null || last.Length < 3 ||
             current.Select(row => row.Key).Distinct().Count() != current.Length ||
             last.Select(row => row.Key).Distinct().Count() != last.Length) return false;
         int tail = Array.FindIndex(current, row => SameRow(row, last[last.Length - 1]));

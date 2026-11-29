@@ -20,7 +20,11 @@ internal interface ICheckedPrivateTransport
 
 internal sealed class PrivateRouteLostException : InvalidOperationException
 {
-    internal PrivateRouteLostException(string detail) : base(detail) { }
+    internal bool CanRefreshSnapshot { get; }
+    internal PrivateRouteLostException(string detail, bool canRefreshSnapshot = false) : base(detail)
+    {
+        CanRefreshSnapshot = canRefreshSnapshot;
+    }
 }
 
 internal sealed class ReplyDraft
@@ -106,6 +110,7 @@ internal sealed class PrivateReplyCore
     private readonly int confirmationMilliseconds;
     private readonly Action<string> progress;
     private readonly string bindingVersion;
+    private readonly string manualRoute, manualEpoch;
     private readonly Stopwatch sessionClock = Stopwatch.StartNew();
     private long lastScanNotice = -30000;
     internal int VisibleRows { get; private set; }
@@ -115,7 +120,7 @@ internal sealed class PrivateReplyCore
 
     internal PrivateReplyCore(PrivateStore store, IPrivateTransport wire, IPrivateReplyProvider provider,
         PrivateRunControl control, Predicate<ReplyRow> permitted, Action<string> log, int confirmationMilliseconds = 18000,
-        Action<string> progress = null)
+        Action<string> progress = null, string manualRoute = null)
     {
         this.store = store;
         this.wire = wire;
@@ -125,13 +130,22 @@ internal sealed class PrivateReplyCore
         this.log = log;
         this.confirmationMilliseconds = confirmationMilliseconds;
         this.progress = progress ?? (_ => { });
-        if (store.State.Binding == null) throw new InvalidOperationException("请先核验并绑定 QQ 私聊");
-        bindingVersion = store.State.Binding.RouteStamp();
+        this.manualRoute = manualRoute;
+        if (manualRoute == null && store.State.Binding == null) throw new InvalidOperationException("请先核验并绑定 QQ 私聊");
+        if (manualRoute != null && store.State.Binding != null) throw new InvalidOperationException("手动回复须使用独立账本");
+        bindingVersion = manualRoute ?? store.State.Binding.RouteStamp();
+        manualEpoch = wire.Epoch;
     }
 
     internal void RequireRoute(string bot, string peer)
     {
         var proof = store.State.Binding;
+        if (manualRoute != null)
+        {
+            if (proof != null || bot != null || peer != null || wire.Epoch != manualEpoch)
+                throw new PrivateRouteLostException(ManualPrivateRoute.InvalidWindow);
+            return;
+        }
         if (proof == null || bot != proof.BotQq || peer != proof.PeerQq || wire.Epoch != proof.Epoch ||
             proof.RouteStamp() != bindingVersion)
             throw new PrivateRouteLostException("请求账号、窗口代际或绑定版本发生变化，请重新核验");
@@ -159,7 +173,7 @@ internal sealed class PrivateReplyCore
             if (PrivateStore.IsPending(item))
             {
                 string reason;
-                var match = ReceiptReview.Find(store, wire, item, control.Token, 0, progress, out reason);
+                var match = ReceiptReview.Find(store, wire, item, control.Token, 0, progress, out reason, manualRoute);
                 if (match) ConfirmLocal(item, reason);
                 else if (item.Phase == PrivatePhase.SubmitIntent) Change(item, PrivatePhase.Uncertain, "重启后仍未核实提交。" + reason);
                 RecoveryBlocked |= !match;
@@ -216,10 +230,11 @@ internal sealed class PrivateReplyCore
         control.Token.ThrowIfCancellationRequested();
         if (control.Paused || RecoveryBlocked || BindingInvalidated) return;
         var current = store.State.Binding;
-        if (current == null) throw new PrivateRouteLostException("原直播绑定已撤销");
-        RequireRoute(current.BotQq, current.PeerQq);
+        RequireRoute(current?.BotQq, current?.PeerQq);
         var scanning = sessionClock.ElapsedMilliseconds;
         var rows = wire.Read();
+        if (rows.Length == 0 && VisibleRows != 0)
+            throw new QqCaptureUnavailableException("empty-history");
         VisibleRows = rows.Length;
         var readFinished = sessionClock.ElapsedMilliseconds;
         ReplyRow[] added;
@@ -227,17 +242,20 @@ internal sealed class PrivateReplyCore
         catch (InvalidOperationException)
         {
             log("receive timeline-discontinuity visible=" + rows.Length + " scan-ms=" + (readFinished - scanning));
-            throw new PrivateRouteLostException("已读到 QQ 消息区，但列表连续性中断。请重新核验原私聊。");
+            throw new PrivateRouteLostException(manualRoute == null ? "已读到 QQ 消息区，但列表连续性中断。请重新核验原私聊。" :
+                "所选 QQ 的消息列表连续性中断，请重新选择并确认私聊。");
         }
-        int accepted = 0;
+        int accepted = 0, own = 0, unknown = 0, nonText = 0, verification = 0, outsideScope = 0;
         foreach (var row in added)
         {
-            if (row.Own == true) { OwnIgnored++; continue; }
-            if (row.Own != false || row.Segments != 1 || String.IsNullOrWhiteSpace(row.RawText) ||
-                store.IsEnrollmentCode(row.RawText) || !permitted(row)) continue;
+            if (row.Own == true) { OwnIgnored++; own++; continue; }
+            if (!row.Own.HasValue) { unknown++; continue; }
+            if (row.Segments != 1 || String.IsNullOrWhiteSpace(row.RawText)) { nonText++; continue; }
+            if (store.IsEnrollmentCode(row.RawText)) { verification++; continue; }
+            if (!permitted(row)) { outsideScope++; continue; }
             var proof = store.State.Binding;
             var item = new PrivateEvent {
-                LocalId = Guid.NewGuid().ToString("N"), BotQq = proof.BotQq, PeerQq = proof.PeerQq,
+                LocalId = Guid.NewGuid().ToString("N"), BotQq = proof?.BotQq, PeerQq = proof?.PeerQq,
                 ObservedUtc = PrivateStore.Stamp(), RuntimeKey = row.Key, Digest = row.Digest, Body = row.RawText,
                 BindingVersion = bindingVersion
             };
@@ -251,10 +269,8 @@ internal sealed class PrivateReplyCore
         if (added.Length != 0 || readFinished - lastScanNotice >= 30000)
         {
             lastScanNotice = readFinished;
-            var own = added.Count(row => row.Own == true);
-            var unknown = added.Count(row => !row.Own.HasValue);
             log("receive scanned visible=" + rows.Length + " appended=" + added.Length + " own=" + own +
-                " direction-unknown=" + unknown + " text-or-scope-filtered=" + (added.Length - own - unknown - accepted) +
+                " direction-unknown=" + unknown + " non-text=" + nonText + " verification=" + verification + " scope=" + outsideScope +
                 " accepted=" + accepted + " scan-ms=" + (readFinished - scanning));
         }
         var evidence = PrivateStore.Observe(rows);
@@ -281,7 +297,8 @@ internal sealed class PrivateReplyCore
         try { timeline.CheckSameConversation(rows); }
         catch (InvalidOperationException) { throw new PrivateRouteLostException("当前消息列表已失去原会话的连续锚点"); }
         if (!rows.Any(row => row.Key == item.RuntimeKey && row.Digest == item.Digest && row.Own == false))
-            throw new PrivateRouteLostException("来信锚点不在当前已核验会话");
+            throw new PrivateRouteLostException(manualRoute == null ? "来信锚点不在当前已核验会话" :
+                "来信已不在手动选中的会话，请重新选择。");
         if (checkMatchingReply && item.RecoveryTag != null && rows.Any(row => row.Text == MessageSnapshot.Normalize(item.Reply)))
             throw new InvalidOperationException("发送前已有相同回复，已暂停");
         control.Check(revision);
@@ -328,6 +345,7 @@ internal sealed class PrivateReplyCore
     private void Respond(PrivateEvent item)
     {
         bool crossed = false;
+        bool writeStarted = false;
         bool generationStarted = false;
         int revision = control.Revision;
         try
@@ -354,7 +372,6 @@ internal sealed class PrivateReplyCore
             }
             ReplyRow[] before = null;
             progress("准备写入及复核发送目标 · " + ShortId(item));
-            Change(item, PrivatePhase.Preparing, "before-editor-write");
             var checkedWire = wire as ICheckedPrivateTransport;
             Action<Action, Action> submitChecked = (prepare, submit) => control.Commit(revision,
                 () => {
@@ -369,18 +386,33 @@ internal sealed class PrivateReplyCore
                 });
             if (checkedWire != null)
                 checkedWire.SubmitChecked(item.Reply, rows => { VerifyRows(item, revision, true, rows); before = rows; },
-                    submitChecked, checkpoint => Timing(item, checkpoint));
+                    submitChecked, checkpoint => {
+                        if (checkpoint == "write-start")
+                        {
+                            Change(item, PrivatePhase.Preparing, "before-editor-write");
+                            writeStarted = true;
+                        }
+                        Timing(item, checkpoint);
+                    });
             else
             {
                 before = Verify(item, revision, true);
                 wire.RequireReady();
+                Change(item, PrivatePhase.Preparing, "before-editor-write");
+                writeStarted = true;
                 wire.Submit(item.Reply, () => before = Verify(item, revision, true), submit => submitChecked(() => { }, submit));
             }
             progress("已提交，等待核验本地回复气泡 · " + ShortId(item));
             string reason;
-            if (!ReceiptReview.Find(store, wire, item, control.Token, confirmationMilliseconds, progress, out reason))
+            if (!ReceiptReview.Find(store, wire, item, control.Token, confirmationMilliseconds, progress, out reason, manualRoute))
                 throw new PrivateRouteLostException(reason);
             ConfirmLocal(item, reason);
+        }
+        catch (InvalidOperationException ex) when (!crossed && !writeStarted && item.Phase == PrivatePhase.Generated &&
+            (ex is QqEditorUnavailableException || ex is QqCaptureUnavailableException))
+        {
+            log("reply fault phase=Generated stage=write-readiness result=" + ex.Message);
+            throw;
         }
         catch (PrivatePausedException)
         {
@@ -395,6 +427,8 @@ internal sealed class PrivateReplyCore
         catch (Exception ex)
         {
             if (item.Phase == PrivatePhase.LocalConfirmed) throw;
+            log("reply fault phase=" + item.Phase + " hr=0x" + ex.HResult.ToString("X8") +
+                " result=" + (crossed ? "after-submit" : "before-submit"));
             if (crossed)
             {
                 RecoveryBlocked = true;
@@ -404,6 +438,8 @@ internal sealed class PrivateReplyCore
                 Change(item, ex is OperationCanceledException ? PrivatePhase.Cancelled : PrivatePhase.Failed,
                     ex is OperationCanceledException ? "stop-before-submit" :
                     ex is ModelReplyException ? "model-" + ((ModelReplyException)ex).Code : "blocked-before-submit");
+            if (!crossed && (ex is QqCaptureUnavailableException || ex is QqEditorUnavailableException))
+                throw new InvalidOperationException("处理这条来信时暂时无法读取 QQ 消息。请检查原私聊和草稿，再恢复运行。", ex);
             throw;
         }
     }

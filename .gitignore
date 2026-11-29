@@ -20,3 +20,6 @@
 .env
 .env.*
 qq-cover.user.*
+
+/out/
+**/data/
