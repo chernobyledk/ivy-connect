@@ -142,10 +142,13 @@ internal sealed class PrivateStore : IDisposable
         catch { item.LocalConfirmedUtc = previousTime; State.ModelTurns = previousTurns; throw; }
     }
 
-    internal void ConfirmPeer(PrivateEvent item)
+    internal void ConfirmPeer(PrivateEvent item, string manualRoute = null)
     {
         var proof = State.Binding;
-        if (!IsPending(item) || proof == null || item.BotQq != proof.BotQq || item.PeerQq != proof.PeerQq || String.IsNullOrEmpty(item.Reply))
+        bool matches = manualRoute == null
+            ? proof != null && item.BotQq == proof.BotQq && item.PeerQq == proof.PeerQq
+            : proof == null && item.BindingVersion == manualRoute;
+        if (!IsPending(item) || !matches || String.IsNullOrEmpty(item.Reply))
             throw new InvalidOperationException("当前记录与待确认任务或原账号对不符");
         var previousTurns = State.ModelTurns;
         var previousSource = item.PeerReceiptSource;

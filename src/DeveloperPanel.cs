@@ -10,43 +10,64 @@ internal sealed class DeveloperPanel : Panel
         AccessibleName = "开发者模式口令" };
     private readonly Label notice = new Label { AutoSize = true, UseMnemonic = false };
     private readonly TextBox detail = ReadOnlyText("脱敏运行诊断");
+    private readonly TextBox connectionDetail = ReadOnlyText("QQ 窗口和进程");
+    private readonly FlowLayoutPanel windowCommands = LabTheme.Row();
+    private readonly FlowLayoutPanel messageCommands = LabTheme.Row();
+    private readonly FlowLayoutPanel dataCommands = LabTheme.Row();
     private readonly Control locked;
     private readonly TabControl unlocked = new TabControl { Dock = DockStyle.Fill, Visible = false };
     private readonly Func<string> summary;
+    private readonly Func<string> connection;
     private readonly Func<bool> defaultMode;
     private readonly CheckBox fallback = new CheckBox { AutoSize = true, Text = "本次允许使用 QQ 原启动方式" };
     internal bool IsUnlocked { get; private set; }
-    internal event Action Closed;
 
     internal DeveloperPanel(Func<string> summary, string folder, Func<bool> defaultMode,
-        Func<bool, bool> changeMode, Action prepareQq)
+        Func<bool, bool> changeMode, Action prepareQq, Func<string> connection = null)
     {
         this.summary = summary;
+        this.connection = connection ?? (() => "暂无已连接窗口。");
         this.defaultMode = defaultMode;
-        Dock = DockStyle.Right;
-        Width = 350;
+        Dock = DockStyle.Fill;
         Padding = new Padding(9);
         Visible = false;
         Font = LabTheme.Font(9);
         if (!SystemInformation.HighContrast) BackColor = Color.White;
-        var title = LabTheme.Row(LabTheme.Section("开发者模式"), Button("关闭", () => Closed?.Invoke()));
+        var title = LabTheme.Section("开发者模式");
         title.Dock = DockStyle.Top;
         var paths = "版本 · " + Application.ProductVersion +
             "\r\n程序 · " + Environment.ProcessPath +
             "\r\n配置与状态 · " + folder +
             "\r\n本机运行日志 · " + Path.Combine(folder, "app.log");
-        var commands = LabTheme.Row(Button("复制", () => Copy(summary())), Button("导出脱敏日志", () => Export(summary())));
+        var commands = LabTheme.Row(Button("复制诊断", () => Copy(summary())), Button("导出脱敏日志", () => Export(summary())));
         commands.Dock = DockStyle.Bottom;
-        var diagnostics = new TabPage("运行诊断");
+        var windows = new TabPage("连接与窗口");
+        windowCommands.Controls.Add(Button("复制窗口信息", () => Copy(connectionDetail.Text)));
+        windowCommands.Dock = DockStyle.Bottom;
+        windows.Controls.Add(connectionDetail);
+        windows.Controls.Add(windowCommands);
+        var messages = new TabPage("消息与发送");
+        var messageHelp = new Label { Dock = DockStyle.Top, AutoSize = true, UseMnemonic = false,
+            Text = "核查只读取出站记录。人工确认只登记你在对端看到的指定回复，已提交的任务不会自动重发。",
+            Padding = new Padding(6) };
+        messages.Controls.Add(messageCommands);
+        messages.Controls.Add(messageHelp);
+        messages.Resize += (_, _) => messageHelp.MaximumSize = new Size(Math.Max(150, messages.ClientSize.Width - 10), 0);
+        var diagnostics = new TabPage("日志与诊断");
         diagnostics.Controls.Add(detail);
         diagnostics.Controls.Add(commands);
-        var locations = new TabPage("版本与路径");
+        var locations = new TabPage("本机数据");
         var locationText = ReadOnlyText("程序与数据位置");
         locationText.Text = paths;
+        dataCommands.Dock = DockStyle.Bottom;
+        dataCommands.Controls.Add(Button("复制路径", () => Copy(paths)));
         locations.Controls.Add(locationText);
-        var startup = new TabPage("QQ 启动");
-        var choices = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1 };
-        choices.Controls.Add(new Label { Text = "默认核对所选 QQ 窗口的后台收发设置。回退只在本次 Ivy 运行期间有效。", AutoSize = true, MaximumSize = new Size(250, 0) });
+        locations.Controls.Add(dataCommands);
+        var startup = new TabPage("高级设置") { AutoScroll = true };
+        var choices = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(6) };
+        var startupHelp = new Label { Text = "连接时默认检查 QQ 的后台设置。回退只在本次 Ivy 运行期间有效。", AutoSize = true };
+        choices.Controls.Add(startupHelp);
+        startup.Resize += (_, _) => startupHelp.MaximumSize = new Size(Math.Max(150, startup.ClientSize.Width - 20), 0);
         choices.Controls.Add(fallback);
         choices.Controls.Add(Button("准备 QQ 启动", prepareQq));
         startup.Controls.Add(choices);
@@ -54,11 +75,13 @@ internal sealed class DeveloperPanel : Panel
             if (!changeMode(fallback.Checked)) notice.Text = "请先停止当前连接或回复，再切换启动方式";
             fallback.Checked = defaultMode();
         };
-        unlocked.TabPages.AddRange(new[] { diagnostics, locations, startup });
+        unlocked.TabPages.AddRange(new[] { windows, messages, diagnostics, locations, startup });
+        unlocked.SelectedIndexChanged += (_, _) => RefreshSnapshot();
         locked = LabTheme.Row(new Label { Text = "输入口令查看技术信息", AutoSize = true }, pin,
             Button("解锁", () => TryUnlock(pin.Text)));
         locked.Dock = DockStyle.Top;
         notice.Dock = DockStyle.Bottom;
+        notice.Padding = new Padding(4);
         pin.KeyDown += (sender, args) => {
             if (args.KeyCode != Keys.Enter) return;
             args.SuppressKeyPress = true;
@@ -68,6 +91,18 @@ internal sealed class DeveloperPanel : Panel
         Controls.Add(locked);
         Controls.Add(notice);
         Controls.Add(title);
+    }
+
+    internal void AddCommands(Control[] windows, Control[] messages, Control[] data)
+    {
+        windowCommands.Controls.AddRange(windows);
+        messageCommands.Controls.AddRange(messages);
+        dataCommands.Controls.AddRange(data);
+    }
+
+    internal void Report(string text)
+    {
+        if (IsUnlocked) notice.Text = text;
     }
 
     private static TextBox ReadOnlyText(string name) => new TextBox { Dock = DockStyle.Fill, Multiline = true,
@@ -130,12 +165,21 @@ internal sealed class DeveloperPanel : Panel
         unlocked.Hide();
         pin.Clear();
         detail.Clear();
+        connectionDetail.Clear();
     }
 
     internal void RefreshSnapshot()
     {
         if (!Visible || !IsUnlocked) return;
-        var text = summary();
-        if (detail.Text != text) detail.Text = text;
+        if (unlocked.SelectedIndex == 0)
+            UpdateText(connectionDetail, connection());
+        if (unlocked.SelectedIndex == 2)
+            UpdateText(detail, summary());
+    }
+
+    private static void UpdateText(TextBox box, string text)
+    {
+        if (box.Text == text || (box.Focused && box.TextLength != 0)) return;
+        box.Text = text;
     }
 }

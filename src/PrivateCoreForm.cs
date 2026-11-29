@@ -28,7 +28,6 @@ internal sealed class PrivateCoreForm : Form
     private readonly Button clearContext = new Button { Text = "清空上下文", AutoSize = true };
     private readonly Button connectQq = new Button { Text = "连接 QQ", AutoSize = true };
     private readonly Button prepareQq = new Button { Text = "重新启动 QQ 应用后台设置", AutoSize = true, Visible = false };
-    private readonly Label compatibilityState = new Label { AutoSize = true, UseMnemonic = false, Visible = false };
     private readonly Button findQq = new Button { Text = "复核已有连接", AutoSize = true };
     private readonly Button manualConnect = new Button { Text = "手工核验（用户确认）", AutoSize = true };
     private readonly Button pickQq = new Button { Text = "选择 QQ 窗口", AutoSize = true };
@@ -37,16 +36,18 @@ internal sealed class PrivateCoreForm : Form
     private readonly Button sideQq = new Button { Text = "侧边摆放", AutoSize = true };
     private readonly Button restoreQq = new Button { Text = "恢复原位置", AutoSize = true };
     private readonly Button showCover = new Button { Text = "显示遮罩", AutoSize = true };
-    private readonly Button closeCover = new Button { Text = "关闭遮罩", AutoSize = true };
     private readonly Button chooseCover = new Button { Text = "选择遮罩图片", AutoSize = true };
     private readonly Button resetCover = new Button { Text = "恢复默认图片", AutoSize = true };
-    private readonly Button recheckReceipt = new Button { Text = "重新核查", AutoSize = true };
+    private readonly Button recheckReceipt = new Button { Text = "核查本地发送", AutoSize = true };
     private readonly Button markPeerReceipt = new Button { Text = "确认对方已收到", AutoSize = true };
     private readonly Label boundChat = new Label { Dock = DockStyle.Fill, UseMnemonic = false };
+    private readonly Label deliveryState = new Label { Dock = DockStyle.Fill, Height = 25, AutoEllipsis = true,
+        UseMnemonic = false, Text = "最近发送 · 暂无" };
     private readonly Label coverStatus = new Label { AutoSize = true, UseMnemonic = false };
     private readonly BindingPromptPanel bindPrompt = new BindingPromptPanel();
     private readonly Panel dashboardScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, TabIndex = 1, TabStop = false };
     private readonly PictureCoverController pictureCover;
+    private readonly ToolStripMenuItem trayCover = new ToolStripMenuItem("显示遮罩");
     private readonly Icon launcherIcon;
     private readonly QqPlacement placement = new QqPlacement();
     private readonly NotifyIcon tray = new NotifyIcon { Text = "Ivy connect" };
@@ -55,7 +56,7 @@ internal sealed class PrivateCoreForm : Form
     private readonly CaptureDiagnostics capture;
     private readonly DeveloperPanel developer;
     private readonly System.Windows.Forms.Timer captureTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-    private Rectangle? beforeDeveloper;
+    private bool coverTransition;
     private PrivateRunControl run;
     private CancellationTokenSource enrollment;
     private CancellationTokenSource discovery;
@@ -67,12 +68,14 @@ internal sealed class PrivateCoreForm : Form
     private QqCompatibilityLaunch.ProcessInfo lastCompatibleLaunch;
     private bool allowDefaultQq;
     private Target compatibilityTarget;
+    private QqCompatibilityLaunch.ProcessInfo compatibilityEvidence;
     private readonly System.Collections.Generic.HashSet<string> restartedQqGenerations = new();
     private PrivateBindingProof liveProof;
     private ManualPrivateRoute liveManual;
     private ManualPrivateRoute confirmedManual;
     private bool manualModeSelected;
     private TableLayoutPanel verifiedAccounts;
+    private TableLayoutPanel mechanicalSection;
     private string runningModelName;
 
     internal PrivateCoreForm(string folder, Predicate<ReplyRow> acceptIncoming = null)
@@ -86,7 +89,7 @@ internal sealed class PrivateCoreForm : Form
             Log("qq-startup-policy result=" + (enabled ? "default-fallback" : "prepared-window"));
             if (enabled) prepareQq.Hide();
             return true;
-        }, async () => { if (run == null) await LaunchCompatibleQq(); });
+        }, async () => { if (run == null) await LaunchCompatibleQq(); }, DescribeConnectionForDeveloper);
         Text = "Ivy connect " + Application.ProductVersion;
         launcherIcon = PresentationAssets.ReadIcon();
         Icon = launcherIcon;
@@ -94,11 +97,12 @@ internal sealed class PrivateCoreForm : Form
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = LabTheme.Font();
-        ClientSize = new Size(775, 690);
+        ClientSize = new Size(760, 716);
         MinimumSize = new Size(560, 410);
         StartPosition = FormStartPosition.CenterScreen;
         BuildLayout();
         pictureCover = new PictureCoverController(folder, text => coverStatus.Text = text);
+        pictureCover.OpenChanged += RefreshCoverToggle;
         DisplayBinding(null, false);
         SetConnection("未连接", "点击「连接 QQ」，打开目标私聊后确认聊天对象。也可选择机械核验。");
         try
@@ -126,7 +130,6 @@ internal sealed class PrivateCoreForm : Form
         prepareQq.Click += async (s, e) => await LaunchCompatibleQq(compatibilityTarget);
         pickQq.Click += async (s, e) => await SelectCandidate();
         advanced.Click += (s, e) => ToggleDeveloper();
-        developer.Closed += CloseDeveloper;
         captureTimer.Tick += (s, e) => {
             if (run != null && !run.Paused && !run.Token.IsCancellationRequested &&
                 capture.CheckStalled() && runStage.Text != "运行阶段 · 正在重新连接")
@@ -137,8 +140,8 @@ internal sealed class PrivateCoreForm : Form
         showQq.Click += async (s, e) => await ArrangeQq("show");
         sideQq.Click += async (s, e) => await ArrangeQq("side");
         restoreQq.Click += async (s, e) => await ArrangeQq("restore");
-        showCover.Click += async (s, e) => await ShowPictureCover();
-        closeCover.Click += (s, e) => pictureCover.Close();
+        showCover.Click += async (s, e) => await TogglePictureCover();
+        trayCover.Click += async (s, e) => await TogglePictureCover();
         chooseCover.Click += (s, e) => ChoosePicture();
         resetCover.Click += (s, e) => ChangePicture(() => pictureCover.Reset());
         recheckReceipt.Click += async (s, e) => await CheckPendingReceipt();
@@ -147,8 +150,7 @@ internal sealed class PrivateCoreForm : Form
         menu.Items.Add("显示控制窗", null, (s, e) => ShowControl());
         menu.Items.Add("停止自动回复", null, (s, e) => RequestStop());
         menu.Items.Add("显示 QQ", null, async (s, e) => await ArrangeQq("show"));
-        menu.Items.Add("关闭遮罩", null, (s, e) => pictureCover.Close());
-        menu.Items.Add("恢复原位置", null, async (s, e) => await ArrangeQq("restore"));
+        menu.Items.Add(trayCover);
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += (s, e) => ShowControl();
         Resize += (s, e) => {
@@ -181,7 +183,7 @@ internal sealed class PrivateCoreForm : Form
             if (enrollment != null) enrollment.Cancel();
         };
         configure.Click += (s, e) => {
-            using (var dialog = new ModelConfigForm(folder, Log, ClearContext, runningModelName)) dialog.ShowDialog(this);
+            using (var dialog = new ModelConfigForm(folder, Log, runningModelName)) dialog.ShowDialog(this);
             RefreshModelSummary();
         };
         clearContext.Click += (s, e) => ClearContext();
@@ -215,20 +217,17 @@ internal sealed class PrivateCoreForm : Form
     private void ToggleDeveloper()
     {
         if (developer.Visible) { CloseDeveloper(); return; }
-        beforeDeveloper = Bounds;
-        var area = Screen.FromControl(this).WorkingArea;
-        var width = Math.Min(area.Width, Width + developer.Width);
-        Bounds = new Rectangle(Math.Clamp(Left, area.Left, area.Right - width), Top, width, Height);
+        dashboardScroll.Hide();
         developer.Open();
-        advanced.Text = "收起诊断";
+        advanced.Text = "返回主界面";
     }
 
     private void CloseDeveloper()
     {
         developer.ClosePanel();
-        if (beforeDeveloper.HasValue) Bounds = beforeDeveloper.Value;
-        beforeDeveloper = null;
+        dashboardScroll.Show();
         advanced.Text = "开发者模式";
+        advanced.Focus();
     }
 
     private TableLayoutPanel Account(string title, int numberIndex, int nicknameIndex)
@@ -259,15 +258,15 @@ internal sealed class PrivateCoreForm : Form
     {
         if (!SystemInformation.HighContrast) { BackColor = LabTheme.Surface; ForeColor = LabTheme.Ink; }
         var buttonSet = new[] { mechanical, bind, start, pause, stop, configure, clearContext, findQq, connectQq, prepareQq, manualConnect, pickQq, advanced,
-            showQq, sideQq, restoreQq, showCover, closeCover, chooseCover, resetCover, recheckReceipt, markPeerReceipt };
+            showQq, sideQq, restoreQq, showCover, chooseCover, resetCover, recheckReceipt, markPeerReceipt };
         foreach (var button in buttonSet) LabTheme.StyleButton(button);
         LabTheme.StyleButton(start, LabTheme.Green);
         LabTheme.StyleButton(stop, LabTheme.Danger);
         LabTheme.StyleButton(configure, LabTheme.Green);
         LabTheme.StyleButton(connectQq, LabTheme.Green);
 
-        var header = new TableLayoutPanel { Dock = DockStyle.Top, Height = 77, ColumnCount = 2,
-            Padding = new Padding(18, 8, 16, 6), TabIndex = 0 };
+        var header = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2,
+            Padding = new Padding(18, 8, 16, 8), TabIndex = 0 };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         if (!SystemInformation.HighContrast) header.BackColor = Color.White;
@@ -276,22 +275,28 @@ internal sealed class PrivateCoreForm : Form
         var identity = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty };
         identity.Controls.Add(title);
         identity.Controls.Add(version);
-        configure.Anchor = AnchorStyles.Right;
+        var headerActions = LabTheme.Row(configure, advanced);
+        headerActions.Anchor = AnchorStyles.Right;
+        headerActions.Dock = DockStyle.None;
+        headerActions.WrapContents = false;
         header.Controls.Add(identity, 0, 0);
-        header.Controls.Add(configure, 1, 0);
+        header.Controls.Add(headerActions, 1, 0);
 
         var stateLine = LabTheme.Row(connectionState, runStage);
         connectionState.Font = LabTheme.Font(11, FontStyle.Bold);
         connectionState.Margin = new Padding(3, 5, 16, 2);
         runStage.Margin = new Padding(3, 7, 2, 2);
-        var summary = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 6, 12, 5), ColumnCount = 1 };
-        if (!SystemInformation.HighContrast) { summary.BackColor = Color.White; status.BackColor = Color.White; status.ForeColor = LabTheme.Ink; }
-        summary.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        summary.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
-        summary.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-        summary.Controls.Add(stateLine, 0, 0);
-        summary.Controls.Add(status, 0, 1);
-        summary.Controls.Add(modelSummary, 0, 2);
+        if (!SystemInformation.HighContrast) { status.BackColor = Color.White; status.ForeColor = LabTheme.Ink; }
+        var connectionCard = Card("QQ 连接与会话");
+        connectionCard.Controls.Add(stateLine);
+        boundChat.AutoEllipsis = true;
+        boundChat.Height = 25;
+        connectionCard.Controls.Add(boundChat);
+        connectionCard.Controls.Add(deliveryState);
+        status.Height = 58;
+        connectionCard.Controls.Add(status);
+        connectionCard.Controls.Add(LabTheme.Row(connectQq, manualConnect, mechanical));
+        connectionCard.Controls.Add(LabTheme.Row(prepareQq));
 
         verifiedAccounts = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2 };
         verifiedAccounts.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
@@ -313,31 +318,51 @@ internal sealed class PrivateCoreForm : Form
         fields[4].Width = 175;
         fields[4].AccessibleName = "自动获取的窗口句柄";
         fields[4].TabStop = false;
+        developer.AddCommands(new Control[] { sideQq, restoreQq },
+            new Control[] { recheckReceipt, markPeerReceipt, clearContext },
+            new Control[] { openData, backup, about });
 
         var body = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1, Padding = new Padding(14, 8, 14, 12), TabIndex = 0 };
-        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        body.Controls.Add(summary);
-        body.Controls.Add(LabTheme.Section("QQ 连接与会话"));
-        body.Controls.Add(boundChat);
-        body.Controls.Add(LabTheme.Row(connectQq, mechanical, manualConnect));
-        body.Controls.Add(LabTheme.Row(compatibilityState, prepareQq));
-        body.Controls.Add(verifiedAccounts);
-        body.Controls.Add(attested);
-        body.Controls.Add(LabTheme.Row(findQq, pickQq, bind));
-        body.Controls.Add(LabTheme.Row(showQq, advanced));
+        // Measure the wrapped rows at the dashboard's width rather than at
+        // their minimum width, which would leave empty space below each card.
+        var column = new ColumnStyle(SizeType.Absolute);
+        body.ColumnStyles.Add(column);
+        void FitDashboard()
+        {
+            column.Width = Math.Max(0, dashboardScroll.ClientSize.Width - body.Padding.Horizontal -
+                SystemInformation.VerticalScrollBarWidth);
+            foreach (TableLayoutPanel card in body.Controls)
+                card.ColumnStyles[0].Width = Math.Max(0, column.Width - card.Padding.Horizontal - card.Margin.Horizontal);
+        }
+        dashboardScroll.SizeChanged += (_, _) => FitDashboard();
+        DpiChanged += (_, _) => BeginInvoke((Action)FitDashboard);
+        body.Controls.Add(connectionCard);
+        mechanicalSection = Card("机械核验");
+        mechanicalSection.Controls.Add(verifiedAccounts);
+        mechanicalSection.Controls.Add(attested);
+        mechanicalSection.Controls.Add(LabTheme.Row(findQq, pickQq, bind));
+        mechanicalSection.Controls.Add(bindPrompt);
+        body.Controls.Add(mechanicalSection);
         ShowMechanicalFields(false);
-        body.Controls.Add(bindPrompt);
-        body.Controls.Add(LabTheme.Section("窗口与遮罩"));
-        body.Controls.Add(LabTheme.Row(sideQq, restoreQq, showCover, closeCover, chooseCover, resetCover));
-        body.Controls.Add(coverStatus);
-        body.Controls.Add(LabTheme.Row(markPeerReceipt, openData, backup, clearContext, about));
+
+        var modelCard = Card("回复模型");
+        modelSummary.MinimumSize = new Size(0, 67);
+        modelSummary.AutoEllipsis = true;
+        modelCard.Controls.Add(modelSummary);
+        body.Controls.Add(modelCard);
+
+        var appearance = Card("遮罩与图片");
+        appearance.Controls.Add(LabTheme.Row(showCover, chooseCover, resetCover, showQq));
+        appearance.Controls.Add(coverStatus);
+        body.Controls.Add(appearance);
         dashboardScroll.Controls.Add(body);
+        FitDashboard();
 
         mode.Items.AddRange(new[] { "固定回复", "模型回复" });
         mode.AccessibleName = "回复方式";
         mode.SelectedIndex = 0;
-        var actions = LabTheme.Row(mode, start, pause, stop, recheckReceipt);
+        var actions = LabTheme.Row(mode, start, pause, stop);
         actions.Dock = DockStyle.Bottom;
         actions.Padding = new Padding(14, 5, 12, 6);
         actions.TabIndex = 2;
@@ -355,6 +380,16 @@ internal sealed class PrivateCoreForm : Form
         };
     }
 
+    private static TableLayoutPanel Card(string heading)
+    {
+        var card = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1, Padding = new Padding(12, 2, 12, 7), Margin = new Padding(0, 0, 0, 8) };
+        card.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute));
+        if (!SystemInformation.HighContrast) card.BackColor = Color.White;
+        card.Controls.Add(LabTheme.Section(heading));
+        return card;
+    }
+
     private void DataAction(bool backup)
     {
         try
@@ -364,7 +399,7 @@ internal sealed class PrivateCoreForm : Form
             {
                 if (run != null || connecting || enrollment != null)
                 {
-                    SetConnection("需要停止", "请先停止回复或身份核验，再备份消息账本。");
+                    developer.Report("请先停止回复或身份核验，再备份消息账本。");
                     return;
                 }
                 var path = LabData.BackupNow(folder);
@@ -372,7 +407,7 @@ internal sealed class PrivateCoreForm : Form
                 LabData.OpenFolder(path);
             }
         }
-        catch (Exception ex) { SetConnection("数据错误", "无法操作本机数据目录。请检查权限和空间。类型 " + ex.GetType().Name); }
+        catch (Exception) { developer.Report("无法操作本机数据目录。请检查权限和空间。"); }
     }
 
     private void ShowControl()
@@ -390,8 +425,7 @@ internal sealed class PrivateCoreForm : Form
 
     private void ShowMechanicalFields(bool show)
     {
-        verifiedAccounts.Visible = attested.Visible = show;
-        findQq.Parent.Visible = show;
+        mechanicalSection.Visible = show;
     }
 
     private void SetConnection(string state, string detail)
@@ -409,6 +443,7 @@ internal sealed class PrivateCoreForm : Form
             connectionState.Text.EndsWith("机械核验完成", StringComparison.Ordinal)
             ? ForeColor : LabTheme.StatusTone(connectionState.Text);
         runStage.Text = "运行阶段 · " + state;
+        runStage.Visible = connectionState.Text != "QQ 连接 · " + state;
         runStage.ForeColor = neutral ? ForeColor : LabTheme.StatusTone(state);
         status.Text = detail;
     }
@@ -416,7 +451,7 @@ internal sealed class PrivateCoreForm : Form
     private void DisplayBinding(PrivateBindingProof proof, bool connected)
     {
         boundChat.Text = proof == null ? "已绑定会话 · 暂无" :
-            (connected ? "已绑定会话 · " : "已保存会话（待连接复核） · ") + proof.PeerDisplay + "（" + proof.PeerQq + "）";
+            (connected ? "当前聊天对象 · " : "已保存聊天对象 · ") + proof.PeerDisplay;
     }
 
     private void ReportConnection(QqConnectionResult result)
@@ -646,7 +681,7 @@ internal sealed class PrivateCoreForm : Form
             operation.Token.ThrowIfCancellationRequested();
             confirmedManual = null;
             compatibilityTarget = null;
-            compatibilityState.Hide();
+            compatibilityEvidence = null;
             prepareQq.Hide();
             boundChat.Text = "当前聊天对象 · 请重新选择";
             SetConnection("等待登录", "请在 QQ 登录并打开目标私聊，再点「连接 QQ」或选择核验方式。");
@@ -689,17 +724,27 @@ internal sealed class PrivateCoreForm : Form
         bool replacedWithoutParameter = info?.HasParameter == false && launched != null &&
             info.ParentPid == launched.Pid && info.Started >= launched.Started && info.Started - launched.Started < TimeSpan.FromMinutes(5);
         compatibilityTarget = target;
-        compatibilityState.Text = info?.HasParameter switch {
-            true => "后台收发设置 · 已检测到启动参数",
-            false => "后台收发设置 · 未检测到启动参数",
-            _ => "后台收发设置 · 暂无法读取"
-        };
-        compatibilityState.Show();
+        compatibilityEvidence = info;
         prepareQq.Visible = !allowDefaultQq && QqCompatibilityLaunch.Evaluate(info, false) != QqCompatibilityLaunch.Readiness.Ready;
         Log("qq-compat-connection pid=" + target.Pid + " hwnd=" + target.Hwnd +
             " stage=selected-instance flag=" + (info?.HasParameter switch { true => "present", false => "absent", _ => "unknown" }) +
             " result=" + (replacedWithoutParameter ? "relaunched-without-parameter" : "window-verified") +
             " mode=" + (allowDefaultQq ? "fallback" : "prepared"));
+    }
+
+    private string DescribeConnectionForDeveloper()
+    {
+        if (compatibilityTarget == null) return "尚无已核对的 QQ 窗口。";
+        var setting = compatibilityEvidence?.HasParameter switch {
+            true => "已检测到",
+            false => "未检测到",
+            _ => "暂无法读取"
+        };
+        return boundChat.Text + Environment.NewLine +
+            "窗口句柄 · " + compatibilityTarget.Hwnd + "    PID · " + compatibilityTarget.Pid + Environment.NewLine +
+            "启动时间 · " + compatibilityTarget.Start.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") + Environment.NewLine +
+            "程序 · " + (compatibilityEvidence?.Executable ?? "未能读取") + Environment.NewLine +
+            "--disable-features=CalculateNativeWinOcclusion · " + setting;
     }
 
     private QqCompatibilityLaunch.ProcessInfo CheckSelectedQq(Target target)
@@ -783,6 +828,7 @@ internal sealed class PrivateCoreForm : Form
             manualModeSelected = true;
             ShowMechanicalFields(false);
             boundChat.Text = "当前聊天对象 · " + choice.Conversation.Name;
+            if (!recheck) RefreshManualDelivery(choice);
             ShowCompatibility(choice.Target, compatibility);
             Log("qq-connect stage=manual-bind result=" + (recheck ? "preserved" : "connected") + " pid=" + choice.Target.Pid);
             SetConnection("已就绪", "已连接用户确认的私聊。点击「开始回复」后等待新消息。");
@@ -804,14 +850,21 @@ internal sealed class PrivateCoreForm : Form
     {
         confirmedManual = null;
         boundChat.Text = "当前聊天对象 · 待手工核验";
+        deliveryState.Text = "最近发送 · 暂无";
         compatibilityTarget = null;
-        compatibilityState.Hide();
+        compatibilityEvidence = null;
         prepareQq.Hide();
     }
 
     private async Task ArrangeQq(string command)
     {
         if (command == "show") pictureCover.Close();
+        if (command == "show" && (liveManual ?? confirmedManual) is ManualPrivateRoute manual)
+        {
+            try { QqPlacement.Show(manual.Target); }
+            catch (Exception ex) { coverStatus.Text = ModelConfigForm.DisplayError(ex); }
+            return;
+        }
         if (run != null)
         {
             if (command == "show")
@@ -859,16 +912,37 @@ internal sealed class PrivateCoreForm : Form
     {
         try
         {
-            if (liveManual != null)
+            var manual = liveManual ?? confirmedManual;
+            if (manual != null)
             {
-                ManualPrivateRoute.RequireWindow(liveManual.Target);
-                pictureCover.Show(liveManual.Target);
+                ManualPrivateRoute.RequireWindow(manual.Target);
+                pictureCover.Show(manual.Target);
                 return;
             }
             var proof = run != null ? liveProof : await LocateQq();
             if (proof != null && !IsDisposed && !closePending) pictureCover.Show(QqConnection.Pinned(proof));
         }
         catch (Exception ex) { coverStatus.Text = "遮罩未打开 · " + ModelConfigForm.DisplayError(ex); }
+    }
+
+    private async Task TogglePictureCover()
+    {
+        if (coverTransition) return;
+        if (pictureCover.IsOpen) { pictureCover.Close(); return; }
+        coverTransition = true;
+        UpdateButtons();
+        try { await ShowPictureCover(); }
+        finally
+        {
+            coverTransition = false;
+            RefreshCoverToggle();
+            if (!IsDisposed) UpdateButtons();
+        }
+    }
+
+    private void RefreshCoverToggle()
+    {
+        showCover.Text = trayCover.Text = pictureCover.IsOpen ? "关闭遮罩" : "显示遮罩";
     }
 
     private void ChoosePicture()
@@ -887,29 +961,51 @@ internal sealed class PrivateCoreForm : Form
     {
         var events = store.State.Events;
         var pending = events.FirstOrDefault(PrivateStore.IsPending);
+        ShowDeliveryState(events);
         capture.Ledger("observed=" + events.Length + " local=" + events.Count(x => x.Phase == PrivatePhase.LocalConfirmed) +
             " pending=" + events.Count(PrivateStore.IsPending) + " failed=" + events.Count(x => x.Phase == PrivatePhase.Failed) +
             " cancelled=" + events.Count(x => x.Phase == PrivatePhase.Cancelled));
         return head +
             (pending == null ? "" : manual ?
-            Environment.NewLine + "手工核验会话的原提交记录已保留。重新选择同一窗口和会话时只核查出站气泡。" :
-            Environment.NewLine + ReceiptDescription(store.State.Binding, pending) + Environment.NewLine +
-            "请点「重新核查」，或到对方客户端核对后点「确认对方已收到」。");
+            Environment.NewLine + "此私聊仍有提交待确认，程序会保留记录。可在开发者模式的「消息与发送」中处理。" :
+            Environment.NewLine + "仍有提交待确认。请到开发者模式的「消息与发送」核查，程序会保留原记录。");
     }
 
-    private static string ReceiptDescription(PrivateBindingProof proof, PrivateEvent item)
+    private void RefreshManualDelivery(ManualPrivateRoute route)
     {
-        var reply = (item.Reply ?? "").Trim().Replace('\r', ' ').Replace('\n', ' ');
-        if (reply.Length > 110) reply = reply.Substring(0, 110) + "…";
+        var journal = route.JournalFolder(folder);
+        if (!File.Exists(Path.Combine(journal, "private-state.dpapi")))
+        {
+            deliveryState.Text = "最近发送 · 暂无";
+            return;
+        }
+        try { using var store = new PrivateStore(journal); ShowDeliveryState(store.State.Events); }
+        catch (Exception) { deliveryState.Text = "最近发送 · 暂无法读取记录"; }
+    }
+
+    private void ShowDeliveryState(PrivateEvent[] events)
+    {
+        var last = events.LastOrDefault(item => item.PeerConfirmedUtc != null ||
+            item.Phase == PrivatePhase.LocalConfirmed || item.Phase == PrivatePhase.Failed);
+        var message = events.Any(PrivateStore.IsPending) ? "已提交，结果待确认" :
+            last == null ? "暂无" : !String.IsNullOrEmpty(last.PeerConfirmedUtc) ? "已登记人工收件" :
+            last.Phase == PrivatePhase.LocalConfirmed ? "已确认本地出站" : "回复未完成";
+        void Paint()
+        {
+            if (IsDisposed) return;
+            deliveryState.Text = "最近发送 · " + message;
+            deliveryState.ForeColor = LabTheme.StatusTone(message);
+        }
+        if (InvokeRequired) BeginInvoke((Action)Paint);
+        else Paint();
+    }
+
+    private static string ReceiptDescription(string chat, PrivateEvent item)
+    {
         var time = item.Submission == null ? item.LegacySubmittedUtc : item.Submission.IntentUtc;
         DateTimeOffset stamp;
         var moment = DateTimeOffset.TryParse(time ?? item.ObservedUtc, out stamp) ? stamp.ToLocalTime().ToString("MM-dd HH:mm:ss") : "时间不详";
-        string cause = item.Detail == "restart-no-reliable-match-no-resend" || item.Detail == "submission-started-no-retry" ?
-            "旧版未找到足够的出站确认依据" : item.Detail == "durable-tail-before-default-action" || item.Detail == "durable-before-default-action" ?
-            "提交窗口内程序退出，动作结果未核实" : item.Detail;
-        var recipient = proof != null && proof.PeerQq == item.PeerQq ? proof.PeerDisplay + "（" + item.PeerQq + "）" : item.PeerQq;
-        return "任务 " + item.LocalId + " · " + recipient + " · " + (time == null ? "观察 " : "提交前记录 ") + moment +
-            "\r\n回复摘要　" + reply + "\r\n待核查原因　" + cause;
+        return chat + " · " + moment + " · " + item.LocalId;
     }
 
     private void ReadLegacySubmissionTime(PrivateEvent item)
@@ -930,6 +1026,9 @@ internal sealed class PrivateCoreForm : Form
 
     private async Task CheckPendingReceipt()
     {
+        if (run != null || connecting || enrollment != null || !developer.IsUnlocked) return;
+        var manual = confirmedManual;
+        var journal = manual?.JournalFolder(folder) ?? folder;
         connecting = true;
         using (var cancel = new CancellationTokenSource())
         {
@@ -938,62 +1037,103 @@ internal sealed class PrivateCoreForm : Form
             try
             {
                 SetConnection("只读核查", "正在核验原私聊和待确认任务…");
+                developer.Report("正在核查原私聊的本地出站记录…");
                 var message = await Task.Run(() => {
-                    using (var store = new PrivateStore(folder))
+                    using (var store = new PrivateStore(journal))
                     {
                         var item = store.State.Events.FirstOrDefault(PrivateStore.IsPending);
-                        if (item == null) return Summary(store, "没有待确认的任务。");
+                        if (item == null) return Summary(store, "当前账本没有待确认的任务。", manual != null);
                         ReadLegacySubmissionTime(item);
                         var proof = store.State.Binding;
-                        if (proof == null || proof.PeerQq != item.PeerQq || proof.BotQq != item.BotQq)
-                            return Summary(store, "请恢复任务的原账号和原私聊，再核查。");
-                        var result = QqConnection.Resolve(proof, QqConnection.Collect(proof, cancel.Token.ThrowIfCancellationRequested, Log), true);
-                        if (result.Binding == null) return Summary(store, result.Detail);
-                        using (var wire = new QqPrivateTransport(result.Binding, cancel.Token.ThrowIfCancellationRequested, Log, true))
+                        if (manual != null && item.BindingVersion != manual.Stamp)
+                            return Summary(store, "请连接原手工核验私聊后再核查。", true);
+                        if (manual == null)
+                        {
+                            if (proof == null || proof.PeerQq != item.PeerQq || proof.BotQq != item.BotQq)
+                                return Summary(store, "请恢复任务的原账号和原私聊，再核查。");
+                            var result = QqConnection.Resolve(proof, QqConnection.Collect(proof, cancel.Token.ThrowIfCancellationRequested, Log), true);
+                            if (result.Binding == null) return Summary(store, result.Detail);
+                            proof = result.Binding;
+                        }
+                        using (var wire = manual == null
+                            ? new QqPrivateTransport(proof, cancel.Token.ThrowIfCancellationRequested, Log, true)
+                            : new QqPrivateTransport(manual, cancel.Token.ThrowIfCancellationRequested, Log))
                         {
                             string reason;
                             if (!ReceiptReview.Find(store, wire, item, cancel.Token, 14000,
-                                text => BeginInvoke(new Action(() => status.Text = text)), out reason)) return Summary(store, reason);
+                                _ => { }, out reason, manual?.Stamp)) return Summary(store, reason, manual != null);
                             cancel.Token.ThrowIfCancellationRequested();
                             store.ConfirmLocal(item, reason);
                             Log("local-id=" + item.LocalId + " phase=LocalConfirmed source=read-only-recheck detail=" + reason);
-                            return Summary(store, "已核查到本地新出站气泡。可重新连接后点击「开始回复」。");
+                            return Summary(store, "已核查到本地新出站气泡。可重新连接后点击「开始回复」。", manual != null);
                         }
                     }
                 }, cancel.Token);
                 SetConnection("已完成核查", message);
+                developer.Report(message);
             }
-            catch (OperationCanceledException) { SetConnection("未连接", "已取消核查，原任务已保留。"); }
-            catch (Exception ex) { SetConnection("核查暂停", ModelConfigForm.DisplayError(ex)); }
+            catch (OperationCanceledException) { status.Text = "已取消核查，原任务已保留。"; developer.Report(status.Text); }
+            catch (Exception ex) { status.Text = "核查暂停 · " + ModelConfigForm.DisplayError(ex); developer.Report(status.Text); }
             finally { discovery = null; connecting = false; Finished(); }
         }
     }
 
     private void ConfirmPeerReceipt()
     {
-        PrivateEvent pending;
-        string evidence;
+        if (run != null || connecting || enrollment != null || !developer.IsUnlocked) return;
         try
         {
-            using (var store = new PrivateStore(folder))
+            var manual = confirmedManual;
+            var items = PendingReceipts(folder, null);
+            if (manual != null) items = items.Concat(PendingReceipts(manual.JournalFolder(folder), manual)).ToArray();
+            if (items.Length == 0)
             {
-                pending = store.State.Events.FirstOrDefault(PrivateStore.IsPending);
-                if (pending == null) { SetConnection("未连接", "没有待确认的任务。"); return; }
-                ReadLegacySubmissionTime(pending);
-                evidence = ReceiptDescription(store.State.Binding, pending);
+                developer.Report("没有可登记的待确认任务。手工核验任务需要先连接原私聊。");
+                return;
             }
-            if (MessageBox.Show(this, evidence + "\r\n\r\n请确认你已在对方 QQ 客户端看到这条具体回复。确认后只登记收件记录。",
-                "Ivy connect · 人工收件确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            using (var store = new PrivateStore(folder))
+            using var dialog = new ReceiptChoiceDialog(items);
+            if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Chosen == null) return;
+            var chosen = dialog.Chosen;
+            using (var store = new PrivateStore(chosen.Journal))
             {
-                var item = store.State.Events.Single(row => row.LocalId == pending.LocalId);
-                item.LegacySubmittedUtc = pending.LegacySubmittedUtc;
-                store.ConfirmPeer(item);
+                var item = store.State.Events.Single(row => row.LocalId == chosen.Id);
+                if (item.BindingVersion != chosen.BindingVersion || (store.State.Binding?.RouteStamp()) != chosen.ProofStamp)
+                    throw new InvalidOperationException("任务的会话记录已经变化，请重新选择。");
+                ReadLegacySubmissionTime(item);
+                store.ConfirmPeer(item, chosen.ManualRoute);
                 Log("local-id=" + item.LocalId + " receipt=peer-confirmed source=" + item.PeerReceiptSource);
-                SetConnection("已登记对方收件", Summary(store, "已记录人工收件确认。请重新连接原私聊，再点击「开始回复」。"));
+                status.Text = Summary(store, "已登记人工收件。", chosen.ManualRoute != null);
+                developer.Report("已登记选中的一条人工收件记录。");
             }
         }
-        catch (Exception ex) { SetConnection("收件登记未完成", ModelConfigForm.DisplayError(ex)); }
+        catch (Exception ex) { developer.Report("收件登记未完成 · " + ModelConfigForm.DisplayError(ex)); }
+    }
+
+    private ReceiptChoice[] PendingReceipts(string journal, ManualPrivateRoute manual)
+    {
+        if (!File.Exists(Path.Combine(journal, "private-state.dpapi"))) return Array.Empty<ReceiptChoice>();
+        using var store = new PrivateStore(journal);
+        var proof = store.State.Binding;
+        if (manual == null && proof == null) return Array.Empty<ReceiptChoice>();
+        string[] secrets = null;
+        try
+        {
+            secrets = ModelCatalogFile.Load(folder).Profiles
+                .SelectMany(profile => new[] { profile.Settings.ApiKey, profile.Settings.ProxyPassword })
+                .Where(value => !String.IsNullOrEmpty(value)).Distinct().OrderByDescending(value => value.Length).ToArray();
+        }
+        catch (Exception) { }
+        return store.State.Events.Where(item => PrivateStore.IsPending(item) && !String.IsNullOrEmpty(item.Reply) &&
+            (manual != null ? item.BindingVersion == manual.Stamp : item.BotQq == proof.BotQq && item.PeerQq == proof.PeerQq))
+            .Select(item => {
+                ReadLegacySubmissionTime(item);
+                var preview = item.Reply.Trim().Replace('\r', ' ').Replace('\n', ' ');
+                if (secrets == null) preview = "配置无法读取，摘要已隐藏";
+                else foreach (var secret in secrets) preview = preview.Replace(secret, "••••");
+                if (preview.Length > 160) preview = preview.Substring(0, 160) + "…";
+                return new ReceiptChoice(journal, item.LocalId, item.BindingVersion, proof?.RouteStamp(),
+                    manual?.Stamp, ReceiptDescription(manual?.Conversation.Name ?? proof.PeerDisplay, item), preview);
+            }).ToArray();
     }
     private void RefreshModelSummary()
     {
@@ -1035,7 +1175,8 @@ internal sealed class PrivateCoreForm : Form
         connectQq.Enabled = prepareQq.Enabled = idle;
         findQq.Enabled = manualConnect.Enabled = pickQq.Enabled = sideQq.Enabled = idle;
         recheckReceipt.Enabled = markPeerReceipt.Enabled = idle;
-        showQq.Enabled = restoreQq.Enabled = showCover.Enabled = !connecting && enrollment == null;
+        showQq.Enabled = restoreQq.Enabled = !connecting && enrollment == null;
+        showCover.Enabled = trayCover.Enabled = showQq.Enabled && !coverTransition;
         pause.Enabled = run != null && !run.Token.IsCancellationRequested;
         stop.Enabled = !idle;
     }
@@ -1064,7 +1205,8 @@ internal sealed class PrivateCoreForm : Form
                     else if (text.StartsWith("已提交", StringComparison.Ordinal)) runStage.Text = "运行阶段 · 发送待确认";
                     else if (text.StartsWith("准备", StringComparison.Ordinal)) runStage.Text = "运行阶段 · 发送前复核";
                     if (run != null && run.Paused) runStage.Text = "运行阶段 · 暂停";
-                    status.Text = text;
+                    var taskSuffix = text.IndexOf(" · ", StringComparison.Ordinal);
+                    status.Text = taskSuffix >= 0 ? text.Substring(0, taskSuffix) : text;
                 }
                 if (run != null && run.Paused) pause.Text = "恢复";
             }

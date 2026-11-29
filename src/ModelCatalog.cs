@@ -42,14 +42,29 @@ public sealed class PrivateModelProfile
 
 public sealed class PrivateModelCatalog
 {
+    internal const string DefaultName = "默认配置";
     public int Schema = 1;
     public string ActiveId;
     public PrivateModelProfile[] Profiles = new PrivateModelProfile[0];
 
     internal PrivateModelProfile Active { get { return Profiles.FirstOrDefault(item => item.Id == ActiveId); } }
+    internal PrivateModelProfile Default => Profiles.FirstOrDefault(item => item.Name == DefaultName);
+
+    // Preserve existing IDs and the active selection. A new catalog can use its
+    // default as soon as the user saves a usable key.
+    internal bool EnsureDefault(bool chooseForNewCatalog = false)
+    {
+        if (Default != null) return false;
+        var profile = PrivateModelProfile.New(DefaultName, new PrivateModelSettings());
+        Profiles = new[] { profile }.Concat(Profiles).ToArray();
+        if (chooseForNewCatalog) ActiveId = profile.Id;
+        return true;
+    }
 
     internal void Put(PrivateModelProfile profile)
     {
+        if (profile.Id == Default?.Id && profile.Name != DefaultName)
+            throw new ModelReplyException("name", "默认配置的名称固定");
         if (String.IsNullOrWhiteSpace(profile.Name) || profile.Name.Length > 60)
             throw new ModelReplyException("name", "请输入 1–60 字的配置名称");
         if (Profiles.Any(item => item.Id != profile.Id && String.Equals(item.Name, profile.Name, StringComparison.OrdinalIgnoreCase)))
@@ -70,6 +85,7 @@ public sealed class PrivateModelCatalog
 
     internal void Remove(string id)
     {
+        if (id == Default?.Id) throw new ModelReplyException("profile", "默认配置不能删除");
         Profiles = Profiles.Where(item => item.Id != id).ToArray();
         if (ActiveId == id) ActiveId = null;
     }
@@ -93,15 +109,22 @@ internal static class ModelCatalogFile
                     catalog.Profiles.Select(profile => profile.Id).Distinct().Count() != catalog.Profiles.Length ||
                     (!String.IsNullOrEmpty(catalog.ActiveId) && catalog.Active == null))
                     throw new InvalidDataException("模型配置库结构有误");
+                if (catalog.EnsureDefault()) ModelSettingsFile.WriteEncrypted(path, Codec, catalog);
                 return catalog;
             }
             var legacyPath = Path.Combine(folder, LegacyFileName);
-            if (!File.Exists(legacyPath)) return new PrivateModelCatalog();
+            if (!File.Exists(legacyPath))
+            {
+                var first = new PrivateModelCatalog();
+                first.EnsureDefault(chooseForNewCatalog: true);
+                ModelSettingsFile.WriteEncrypted(path, Codec, first);
+                return first;
+            }
             var prior = ModelSettingsFile.Load(legacyPath);
             var recognition = ModelCapabilities.Recognize(prior.Endpoint);
             if (recognition.Suggestion != null) prior.Provider = recognition.Suggestion;
             if (ModelCapabilities.SupportsThinking(prior)) prior.ThinkingMode = "disabled";
-            var imported = PrivateModelProfile.New("默认配置", prior);
+            var imported = PrivateModelProfile.New(PrivateModelCatalog.DefaultName, prior);
             var migrated = new PrivateModelCatalog { Profiles = new[] { imported }, ActiveId = imported.Id };
             ModelSettingsFile.WriteEncrypted(path, Codec, migrated);
             return migrated;

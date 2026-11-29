@@ -13,9 +13,12 @@ internal sealed class ModelConfigForm : Form
 
     private readonly string folder;
     private readonly Action<string> log;
-    private readonly Action clearContext;
     private readonly Label result = new Label { Dock = DockStyle.Fill, Padding = new Padding(8),
         UseMnemonic = false, UseCompatibleTextRendering = true };
+    private readonly Label currentProfile = new Label { Dock = DockStyle.Top, Height = 25, AutoEllipsis = true,
+        Padding = new Padding(10, 4, 10, 0), UseMnemonic = false };
+    private readonly Label editingProfile = new Label { Dock = DockStyle.Top, Height = 28, AutoEllipsis = true,
+        Padding = new Padding(8, 6, 8, 0), UseMnemonic = false };
     private readonly Label keyState = new Label { AutoSize = true };
     private readonly Label thinkingNote = new Label { AutoSize = true, Padding = new Padding(0, 3, 0, 0) };
     private readonly ListBox profiles = new ListBox { Dock = DockStyle.Fill };
@@ -32,6 +35,7 @@ internal sealed class ModelConfigForm : Form
     private readonly NumericUpDown turns = new NumericUpDown { Minimum = 0, Maximum = 8 };
     private readonly NumericUpDown output = new NumericUpDown { Minimum = 0, Maximum = 32768, Width = 85 };
     private readonly FlowLayoutPanel actions = new FlowLayoutPanel(), profileActions = new FlowLayoutPanel();
+    private readonly Button deleteProfile;
     private readonly TabControl pages = new TabControl { Dock = DockStyle.Fill };
     private TableLayoutPanel editor;
     private readonly Button identify = new Button { Text = "识别服务商", AutoSize = true };
@@ -42,6 +46,7 @@ internal sealed class ModelConfigForm : Form
     private readonly Icon dialogIcon;
     private PrivateModelCatalog catalog;
     private PrivateModelProfile editing;
+    private PrivateModelSettings draftBaseline;
     private CancellationTokenSource active;
     private bool populating;
     private string Provider { get { return ((ModelPreset)provider.SelectedItem ?? ModelCapabilities.Presets.Last()).Name; } }
@@ -64,20 +69,19 @@ internal sealed class ModelConfigForm : Form
         return button;
     }
 
-    internal ModelConfigForm(string folder, Action<string> log, Action clearContext, string runningName = null)
+    internal ModelConfigForm(string folder, Action<string> log, string runningName = null)
     {
         this.folder = folder;
         this.log = log;
-        this.clearContext = clearContext;
         Text = "Ivy connect · 模型与密钥";
         dialogIcon = PresentationAssets.ReadIcon();
         Icon = dialogIcon;
         AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi; Font = LabTheme.Font(); ClientSize = new Size(910, 550);
         MinimumSize = new Size(650, 435); if (!SystemInformation.HighContrast) { BackColor = LabTheme.Surface; ForeColor = LabTheme.Ink; }
         StartPosition = FormStartPosition.CenterParent;
-        var hint = new Label { Dock = DockStyle.Top, Height = 62, Padding = new Padding(8, 6, 8, 0), Text =
-            (runningName == null ? "手动选择模型配置与密钥。" : "运行中的会话继续使用「" + runningName + "」的启动快照。") +
-            "\r\n切换、编辑和删除在下一次停止并启动后生效。模型切换与当前 QQ 会话相互独立。" };
+        var hint = new Label { Dock = DockStyle.Top, Height = 31, Padding = new Padding(10, 5, 10, 0),
+            AutoEllipsis = true, UseMnemonic = false, Text = runningName == null ? "保存后，回复会在下次启动时采用当前配置。" :
+                "本次运行使用「" + runningName + "」的启动快照。修改将在下次启动时生效。" };
         provider.Items.AddRange(ModelCapabilities.Presets);
         network.Items.AddRange(new[] { "跟随系统（默认）", "直接连接", "自定义 HTTP 代理" });
         network.Width = 190;
@@ -95,40 +99,28 @@ internal sealed class ModelConfigForm : Form
         AddRow("接口类型", protocol);
         AddRow("模型 ID", model);
         AddRow("填写提示", modelHint, 45);
-        var showApi = new CheckBox { Text = "显示 API 地址与识别选项", AutoSize = true };
-        AddRow("高级连接", showApi);
-        var apiRows = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3, Visible = false };
+        var apiRows = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
         apiRows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         apiRows.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        apiRows.Controls.Add(new Label { Text = "基础或完整 API 地址", AutoSize = true }, 0, 0);
         endpoint.Dock = DockStyle.Fill;
-        apiRows.Controls.Add(endpoint, 0, 1);
-        apiRows.Controls.Add(identify, 1, 1);
-        resolved.Dock = DockStyle.Fill;
-        apiRows.Controls.Add(resolved, 0, 2);
-        apiRows.SetColumnSpan(resolved, 2);
-        var apiRowIndex = editor.RowCount;
-        AddRow("", apiRows, 0);
-        editor.SetColumn(apiRows, 0);
-        editor.SetColumnSpan(apiRows, 2);
-        var serviceEditor = editor;
-        showApi.CheckedChanged += (s, e) => {
-            apiRows.Visible = showApi.Checked;
-            serviceEditor.RowStyles[apiRowIndex].Height = showApi.Checked ? showApi.Height * 5.8f : 0;
-        };
-        provider.SelectedIndexChanged += (s, e) => { if (Provider == PrivateModelSettings.Compatible) showApi.Checked = true; };
+        apiRows.Controls.Add(endpoint, 0, 0);
+        apiRows.Controls.Add(identify, 1, 0);
+        AddRow("API 地址", apiRows, 43);
+        AddRow("实际请求地址", resolved, 36);
 
-        AddPage("密钥");
         key.Width = 195;
-        AddRow("API 密钥", Line(key, removeKey), 63);
+        AddRow("API 密钥", Line(key, removeKey), 54);
         AddRow("密钥状态", keyState, 50);
-        AddPage("网络");
+        AddPage("网络与检查");
         AddRow("网络方式", network);
         AddRow("HTTP 代理地址", proxy);
         AddRow("代理用户名", proxyUser);
         AddRow("代理密码", proxyPassword);
         AddRow("认证管理", removeProxyAuth);
         AddRow("代理认证状态", proxyState, 55);
+        AddRow("接口检查", Line(ButtonFor("轻量检查", async () => await Check("check")),
+            ButtonFor("查询模型列表", async () => await Check("list")),
+            ButtonFor("测试真实回答…", async () => await Check("answer"))), 106);
 
         AddPage("生成设置");
         thinking.Width = 122;
@@ -141,19 +133,17 @@ internal sealed class ModelConfigForm : Form
         AddRow("角色名称", roleName);
         AddRow("角色设定", role, 96);
         AddRow("角色操作", Line(ButtonFor("填入示例", FillExample),
-            ButtonFor("清空角色", () => { roleName.Clear(); role.Clear(); }),
-            ButtonFor("清空聊天上下文…", clearContext)), 90);
+            ButtonFor("清空角色", () => { roleName.Clear(); role.Clear(); })), 54);
 
         actions.Dock = DockStyle.Bottom;
         actions.AutoSize = true;
         var save = ButtonFor("加密保存", Save);
         LabTheme.StyleButton(save, LabTheme.Green);
-        actions.Controls.AddRange(new[] { save, ButtonFor("设为当前", SelectCurrent),
-            ButtonFor("轻量检查", async () => await Check("check")), ButtonFor("查询模型列表", async () => await Check("list")),
-            ButtonFor("测试真实回答…", async () => await Check("answer")) });
+        actions.Controls.AddRange(new[] { save, ButtonFor("设为当前", SelectCurrent), ButtonFor("关闭", Close) });
         profileActions.Dock = DockStyle.Bottom;
         profileActions.AutoSize = true;
-        profileActions.Controls.AddRange(new[] { ButtonFor("新增", StartNew), ButtonFor("复制…", Duplicate), ButtonFor("删除…", Remove) });
+        deleteProfile = ButtonFor("删除…", Remove);
+        profileActions.Controls.AddRange(new[] { ButtonFor("新增", StartNew), ButtonFor("复制…", Duplicate), deleteProfile });
         var left = new Panel { Dock = DockStyle.Left, Width = 170, Padding = new Padding(8, 0, 8, 4), TabIndex = 0 };
         left.Controls.Add(profiles);
         left.Controls.Add(profileActions);
@@ -162,13 +152,15 @@ internal sealed class ModelConfigForm : Form
         left.Controls.Add(listLabel);
         var right = new Panel { Dock = DockStyle.Fill, TabIndex = 1 };
         result.Dock = DockStyle.Bottom;
-        result.Height = 61;
+        result.Height = 49;
         right.Controls.Add(pages);
+        right.Controls.Add(editingProfile);
         right.Controls.Add(result);
         right.Controls.Add(actions);
         Controls.Add(right);
         Controls.Add(left);
         Controls.Add(hint);
+        Controls.Add(currentProfile);
         Shown += (s, e) => {
             var area = Screen.FromControl(this).WorkingArea;
             if (Width > area.Width || Height > area.Height)
@@ -186,15 +178,32 @@ internal sealed class ModelConfigForm : Form
         removeProxyAuth.CheckedChanged += (s, e) => UpdateProxyState();
         removeKey.CheckedChanged += (s, e) => UpdateKeyState();
         profiles.SelectedIndexChanged += (s, e) => {
-            if (!populating && profiles.SelectedItem is PrivateModelProfile) ShowProfile((PrivateModelProfile)profiles.SelectedItem);
+            if (populating || profiles.SelectedItem is not PrivateModelProfile selected) return;
+            if (ConfirmDiscard()) ShowProfile(selected);
+            else
+            {
+                populating = true;
+                profiles.SelectedItem = editing;
+                populating = false;
+            }
         };
-        FormClosing += (s, e) => { if (active != null) active.Cancel(); };
+        foreach (var input in new[] { name, endpoint, model, key, proxy, proxyUser, proxyPassword, roleName, role })
+            input.TextChanged += (_, _) => UpdateProfileLabels();
+        foreach (var input in new[] { provider, protocol, thinking, effort, network })
+            input.SelectedIndexChanged += (_, _) => UpdateProfileLabels();
+        foreach (var input in new[] { timeout, turns, output })
+            input.ValueChanged += (_, _) => UpdateProfileLabels();
+        removeKey.CheckedChanged += (_, _) => UpdateProfileLabels();
+        removeProxyAuth.CheckedChanged += (_, _) => UpdateProfileLabels();
+        FormClosing += (s, e) => {
+            if (!ConfirmDiscard()) { e.Cancel = true; return; }
+            active?.Cancel();
+        };
         FormClosed += (s, e) => { tips.Dispose(); dialogIcon.Dispose(); };
         try
         {
             catalog = ModelCatalogFile.Load(folder);
-            RefreshList(catalog.Active ?? catalog.Profiles.FirstOrDefault());
-            result.Text = "保存后点「设为当前配置」。角色设定变更会用于以后启动的请求，已有上下文会保留。";
+            RefreshList(catalog.Active ?? catalog.Default);
         }
         catch (Exception error)
         {
@@ -242,6 +251,8 @@ internal sealed class ModelConfigForm : Form
         editing = profile;
         var values = profile == null ? new PrivateModelSettings() : profile.Settings;
         name.Text = profile == null ? "" : profile.Name;
+        name.ReadOnly = profile != null && profile.Id == catalog.Default?.Id;
+        deleteProfile.Enabled = profile != null && !name.ReadOnly;
         provider.SelectedItem = ModelCapabilities.Preset(values.Provider) ?? ModelCapabilities.Presets.Last();
         SetProtocols(values.Protocol);
         endpoint.Text = values.Endpoint;
@@ -261,8 +272,23 @@ internal sealed class ModelConfigForm : Form
         populating = false;
         UpdateAddress(values.ThinkingMode, values.ThinkingEffort);
         UpdateProxyState();
-        if (profile != null)
-            result.Text = (catalog.ActiveId == profile.Id ? "当前配置 · " : "已保存 · ") + profile.Availability();
+        draftBaseline = ReadFields();
+        UpdateProfileLabels();
+        result.Text = profile == null ? "填写后点击「加密保存」。" : profile.Availability();
+    }
+
+    private bool HasDraft() => draftBaseline != null && (name.Text.Trim() != (editing?.Name ?? "") ||
+        !SameSettings(ReadFields(), draftBaseline));
+
+    private bool ConfirmDiscard() => !HasDraft() || MessageBox.Show(this,
+        "当前编辑有未保存的修改。要放弃这些修改吗？", "模型与密钥 · 未保存",
+        MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+
+    private void UpdateProfileLabels()
+    {
+        if (populating || catalog == null) return;
+        currentProfile.Text = "当前配置 · " + (catalog.Active?.Name ?? "未选择");
+        editingProfile.Text = "正在编辑 · " + (editing?.Name ?? "新配置") + (HasDraft() ? "（未保存）" : "");
     }
 
     private sealed class Option
@@ -386,6 +412,7 @@ internal sealed class ModelConfigForm : Form
 
     private void StartNew()
     {
+        if (!ConfirmDiscard()) return;
         RefreshList(null);
         name.Focus();
         result.Text = "请填写新配置。点「加密保存」后可设为当前。";
@@ -402,7 +429,8 @@ internal sealed class ModelConfigForm : Form
             catalog.Put(value);
             ModelCatalogFile.Save(folder, catalog);
             RefreshList(value);
-            result.Text = "配置已加密保存。已有聊天上下文已保留。";
+            result.Text = catalog.ActiveId == value.Id ? "已加密保存。下次开始回复时使用此配置。" :
+                "已加密保存。如需使用，点击「设为当前」。";
         }
         catch (Exception error) { ReloadCatalogAfterError(error); }
     }
@@ -410,12 +438,13 @@ internal sealed class ModelConfigForm : Form
     private void SelectCurrent()
     {
         if (editing == null) { result.Text = "请先加密保存配置。"; return; }
-        if (name.Text.Trim() != editing.Name || !SameSettings(ReadFields(), editing.Settings))
+        if (HasDraft())
         { result.Text = "请先保存修改，再设为当前配置。"; return; }
         try
         {
             catalog.Select(editing.Id);
             ModelCatalogFile.Save(folder, catalog);
+            UpdateProfileLabels();
             result.Text = "已设为当前配置。下次开始回复时使用这套设置。";
         }
         catch (Exception error) { ReloadCatalogAfterError(error); }
@@ -424,6 +453,7 @@ internal sealed class ModelConfigForm : Form
     private void Duplicate()
     {
         if (editing == null) { result.Text = "请选择要复制的已保存配置。"; return; }
+        if (!ConfirmDiscard()) return;
         var answer = MessageBox.Show(this, "复制选中的已保存配置。是否一并复制已加密保存的 API 密钥和代理认证？",
             "复制配置", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (answer == DialogResult.Cancel) return;
@@ -444,14 +474,14 @@ internal sealed class ModelConfigForm : Form
 
     private void Remove()
     {
-        if (editing == null) return;
+        if (editing == null || editing.Id == catalog.Default?.Id) return;
         if (MessageBox.Show(this, "删除所选配置及其中的密钥？运行中的会话保留启动快照，删除当前配置后需手动选一套再启动。",
             "删除配置", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         try
         {
             catalog.Remove(editing.Id);
             ModelCatalogFile.Save(folder, catalog);
-            RefreshList(catalog.Active ?? catalog.Profiles.FirstOrDefault());
+            RefreshList(catalog.Active ?? catalog.Default);
             result.Text = "已删除所选配置。";
         }
         catch (Exception error) { ReloadCatalogAfterError(error); }

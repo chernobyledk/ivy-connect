@@ -52,6 +52,8 @@ internal sealed class PictureCoverController : IDisposable
     private Target target;
     private string source;
     internal IntPtr Window { get { return cover == null ? IntPtr.Zero : cover.Handle; } }
+    internal bool IsOpen => cover != null && !cover.IsDisposed && cover.Visible;
+    internal event Action OpenChanged;
 
     internal PictureCoverController(string profile, Action<string> report, string defaultFile = null)
     {
@@ -96,7 +98,7 @@ internal sealed class PictureCoverController : IDisposable
         Describe();
     }
 
-    private void Describe() { report("遮罩" + (cover == null ? "关闭" : "开启") + " · " + source); }
+    private void Describe() { report("遮罩" + (IsOpen ? "开启" : "关闭") + " · " + source); }
 
     internal void UseCustom(string path)
     {
@@ -133,11 +135,16 @@ internal sealed class PictureCoverController : IDisposable
 
     internal void Show(Target window)
     {
-        Close();
+        if (cover != null) return;
         target = window;
         cover = new Cover(false);
         cover.UseImage(image);
-        if (Update()) { timer.Start(); Describe(); }
+        if (Update())
+        {
+            timer.Start();
+            Describe();
+            OpenChanged?.Invoke();
+        }
     }
 
     private bool Update()
@@ -153,9 +160,11 @@ internal sealed class PictureCoverController : IDisposable
     internal void Close()
     {
         timer.Stop();
+        bool hadWindow = cover != null;
         if (cover != null) { cover.Dispose(); cover = null; }
         target = null;
         Describe();
+        if (hadWindow) OpenChanged?.Invoke();
     }
 
     public void Dispose()

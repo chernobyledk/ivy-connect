@@ -410,7 +410,7 @@ internal static class ModelChecks
         var original = ModelSettingsFile.Load(Path.Combine(folder, "model-settings.dpapi"));
         original.RolePrompt = "existing private fixture persona";
         ModelSettingsFile.Save(Path.Combine(folder, "model-settings.dpapi"), original);
-        using (var dialog = new ModelConfigForm(folder, Console.WriteLine, () => { throw new Exception("unexpected context clear"); }))
+        using (var dialog = new ModelConfigForm(folder, Console.WriteLine))
         {
             var role = PrivateField<TextBox>(dialog, "role");
             var password = PrivateField<TextBox>(dialog, "key");
@@ -456,13 +456,15 @@ internal static class ModelChecks
 
     private static void CheckResponsiveProbe(string folder, LoopbackDeepSeek server)
     {
-        using (var settings = new ModelConfigForm(folder, Ignore, () => { }))
+        using (var settings = new ModelConfigForm(folder, Ignore))
         using (var pulse = new System.Windows.Forms.Timer { Interval = 100 })
         {
             var ownProcess = System.Diagnostics.Process.GetCurrentProcess().Id;
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
             var result = PrivateField<Label>(settings, "result");
             var probe = Children(settings).OfType<Button>().Single(button => button.Text == "测试真实回答…");
+            PrivateField<TabControl>(settings, "pages").SelectedIndex = 1;
+            var originalModel = PrivateField<TextBox>(settings, "model").Text;
             PrivateField<TextBox>(settings, "model").Text = "test-delay";
             int ticksWhileRequest = 0;
             bool confirmed = false, completed = false;
@@ -475,6 +477,7 @@ internal static class ModelChecks
                 if (completed || elapsed.Elapsed.TotalSeconds > 10)
                 {
                     pulse.Stop();
+                    PrivateField<TextBox>(settings, "model").Text = originalModel;
                     settings.Close();
                 }
             };
