@@ -31,12 +31,19 @@ public sealed class PrivateEvent
     public PrivateSubmissionEvidence Submission;
     public string LocalConfirmedUtc, PeerConfirmedUtc, PeerReceiptSource, LegacySubmittedUtc;
     public int ContextLimit;
+    public string ContextKey;
     public PrivatePhase Phase;
 }
 
 public sealed class PrivateModelTurn
 {
     public string User, Assistant;
+    public string ContextKey;
+}
+
+public sealed class PrivateModelThread
+{
+    public string Scope, Id;
 }
 
 public sealed class PrivateState
@@ -47,6 +54,7 @@ public sealed class PrivateState
     public string[] Snapshot = new string[0];
     public string SnapshotEpoch;
     public PrivateModelTurn[] ModelTurns = new PrivateModelTurn[0];
+    public PrivateModelThread[] ModelThreads = new PrivateModelThread[0];
     public string[] EnrollmentCodeHashes = new string[0];
 }
 
@@ -134,10 +142,7 @@ internal sealed class PrivateStore : IDisposable
         var previousTurns = State.ModelTurns;
         var previousTime = item.LocalConfirmedUtc;
         item.LocalConfirmedUtc = Stamp();
-        if (item.ContextLimit > 0)
-            State.ModelTurns = ModelReplyContext.Recent(State.ModelTurns.Concat(new[] {
-                new PrivateModelTurn { User = item.Body, Assistant = item.Reply }
-            }), item.ContextLimit).ToArray();
+        AppendModelTurn(item);
         try { Set(item, PrivatePhase.LocalConfirmed, detail); }
         catch { item.LocalConfirmedUtc = previousTime; State.ModelTurns = previousTurns; throw; }
     }
@@ -154,10 +159,7 @@ internal sealed class PrivateStore : IDisposable
         var previousSource = item.PeerReceiptSource;
         item.PeerConfirmedUtc = Stamp();
         item.PeerReceiptSource = "operator-reported-peer-client";
-        if (item.ContextLimit > 0)
-            State.ModelTurns = ModelReplyContext.Recent(State.ModelTurns.Concat(new[] {
-                new PrivateModelTurn { User = item.Body, Assistant = item.Reply }
-            }), item.ContextLimit).ToArray();
+        AppendModelTurn(item);
         try { Save(); }
         catch { item.PeerConfirmedUtc = null; item.PeerReceiptSource = previousSource; State.ModelTurns = previousTurns; throw; }
     }
@@ -182,10 +184,45 @@ internal sealed class PrivateStore : IDisposable
         Save();
     }
 
-    internal void ClearModelContext()
+    private void AppendModelTurn(PrivateEvent item)
     {
-        State.ModelTurns = new PrivateModelTurn[0];
-        Save();
+        if (item.ContextLimit == 0) return;
+        var turn = new PrivateModelTurn { User = item.Body, Assistant = item.Reply, ContextKey = item.ContextKey };
+        State.ModelTurns = State.ModelTurns.Append(turn).ToArray();
+    }
+
+    internal PrivateModelTurn[] ModelContext(string key) =>
+        State.ModelTurns.Where(turn => turn.ContextKey == key).ToArray();
+
+    internal string CurrentContextKey(string scope)
+    {
+        var thread = State.ModelThreads.FirstOrDefault(value => value.Scope == scope);
+        return thread == null ? scope : scope + "/" + thread.Id;
+    }
+
+    internal void NewModelContext(string scope)
+    {
+        var previous = State.ModelThreads;
+        State.ModelThreads = previous.Where(value => value.Scope != scope)
+            .Append(new PrivateModelThread { Scope = scope, Id = Guid.NewGuid().ToString("N") }).ToArray();
+        try { Save(); }
+        catch { State.ModelThreads = previous; throw; }
+    }
+
+    internal void ClearModelContext(string key = null)
+    {
+        var previous = State.ModelTurns;
+        var pending = State.Events.Where(item => item.ContextKey == key && item.ContextLimit != 0 && IsPending(item))
+            .Select(item => (Item: item, Limit: item.ContextLimit)).ToArray();
+        State.ModelTurns = previous.Where(turn => turn.ContextKey != key).ToArray();
+        foreach (var entry in pending) entry.Item.ContextLimit = 0;
+        try { Save(); }
+        catch
+        {
+            State.ModelTurns = previous;
+            foreach (var entry in pending) entry.Item.ContextLimit = entry.Limit;
+            throw;
+        }
     }
 
     internal bool IsEnrollmentCode(string value)

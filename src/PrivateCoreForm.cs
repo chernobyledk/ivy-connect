@@ -25,7 +25,10 @@ internal sealed class PrivateCoreForm : Form
     private readonly Button configure = new Button { Text = "模型与密钥", AutoSize = true };
     private readonly Label modelSummary = new Label { Dock = DockStyle.Fill, Padding = new Padding(0, 5, 0, 4),
         UseMnemonic = false, UseCompatibleTextRendering = true };
-    private readonly Button clearContext = new Button { Text = "清空上下文", AutoSize = true };
+    private readonly Button roleSettings = new Button { Text = "打开角色与上下文", AutoSize = true };
+    private readonly Label roleSummary = new Label { Dock = DockStyle.Fill, AutoSize = true, UseMnemonic = false };
+    private readonly Label roleBudgetNotice = new Label { Dock = DockStyle.Fill, AutoSize = true, UseMnemonic = false, Visible = false };
+    private ModelContextReport lastModelContext;
     private readonly Button connectQq = new Button { Text = "连接 QQ", AutoSize = true };
     private readonly Button prepareQq = new Button { Text = "重新启动 QQ 应用后台设置", AutoSize = true, Visible = false };
     private readonly Button findQq = new Button { Text = "复核已有连接", AutoSize = true };
@@ -76,7 +79,7 @@ internal sealed class PrivateCoreForm : Form
     private bool manualModeSelected;
     private TableLayoutPanel verifiedAccounts;
     private TableLayoutPanel mechanicalSection;
-    private string runningModelName;
+    private bool runningModel;
 
     internal PrivateCoreForm(string folder, Predicate<ReplyRow> acceptIncoming = null)
     {
@@ -89,7 +92,7 @@ internal sealed class PrivateCoreForm : Form
             Log("qq-startup-policy result=" + (enabled ? "default-fallback" : "prepared-window"));
             if (enabled) prepareQq.Hide();
             return true;
-        }, async () => { if (run == null) await LaunchCompatibleQq(); }, DescribeConnectionForDeveloper);
+        }, async () => { if (run == null) await LaunchCompatibleQq(); }, DescribeConnectionForDeveloper, DescribeMemoryForDeveloper);
         Text = "Ivy connect " + Application.ProductVersion;
         launcherIcon = PresentationAssets.ReadIcon();
         Icon = launcherIcon;
@@ -183,10 +186,18 @@ internal sealed class PrivateCoreForm : Form
             if (enrollment != null) enrollment.Cancel();
         };
         configure.Click += (s, e) => {
-            using (var dialog = new ModelConfigForm(folder, Log, runningModelName)) dialog.ShowDialog(this);
+            using (var dialog = new ModelConfigForm(folder, Log)) dialog.ShowDialog(this);
             RefreshModelSummary();
         };
-        clearContext.Click += (s, e) => ClearContext();
+        roleSettings.Click += (s, e) => {
+            try
+            {
+                using var dialog = new RoleSettingsForm(folder, run == null && enrollment == null && !connecting, ChangeModelContext);
+                dialog.ShowDialog(this);
+                RefreshModelSummary();
+            }
+            catch (Exception error) { status.Text = "无法打开角色设置 · " + ModelConfigForm.DisplayError(error); }
+        };
         mode.SelectedIndexChanged += (s, e) => {
             status.Text = mode.SelectedIndex == 0 ? "固定回复模式。点击启动后开始监听。" :
                 "模型回复模式。启动后，已绑定私聊的新文字和设置范围内的上下文会发送给所配置的 API。";
@@ -257,7 +268,7 @@ internal sealed class PrivateCoreForm : Form
     private void BuildLayout()
     {
         if (!SystemInformation.HighContrast) { BackColor = LabTheme.Surface; ForeColor = LabTheme.Ink; }
-        var buttonSet = new[] { mechanical, bind, start, pause, stop, configure, clearContext, findQq, connectQq, prepareQq, manualConnect, pickQq, advanced,
+        var buttonSet = new[] { mechanical, bind, start, pause, stop, configure, roleSettings, findQq, connectQq, prepareQq, manualConnect, pickQq, advanced,
             showQq, sideQq, restoreQq, showCover, chooseCover, resetCover, recheckReceipt, markPeerReceipt };
         foreach (var button in buttonSet) LabTheme.StyleButton(button);
         LabTheme.StyleButton(start, LabTheme.Green);
@@ -287,7 +298,7 @@ internal sealed class PrivateCoreForm : Form
         connectionState.Margin = new Padding(3, 5, 16, 2);
         runStage.Margin = new Padding(3, 7, 2, 2);
         if (!SystemInformation.HighContrast) { status.BackColor = Color.White; status.ForeColor = LabTheme.Ink; }
-        var connectionCard = Card("QQ 连接与会话");
+        var connectionCard = Card("QQ 连接与回复");
         connectionCard.Controls.Add(stateLine);
         boundChat.AutoEllipsis = true;
         boundChat.Height = 25;
@@ -319,7 +330,7 @@ internal sealed class PrivateCoreForm : Form
         fields[4].AccessibleName = "自动获取的窗口句柄";
         fields[4].TabStop = false;
         developer.AddCommands(new Control[] { sideQq, restoreQq },
-            new Control[] { recheckReceipt, markPeerReceipt, clearContext },
+            new Control[] { recheckReceipt, markPeerReceipt },
             new Control[] { openData, backup, about });
 
         var body = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -346,11 +357,17 @@ internal sealed class PrivateCoreForm : Form
         body.Controls.Add(mechanicalSection);
         ShowMechanicalFields(false);
 
-        var modelCard = Card("回复模型");
+        var modelCard = Card("模型与密钥");
         modelSummary.MinimumSize = new Size(0, 67);
         modelSummary.AutoEllipsis = true;
         modelCard.Controls.Add(modelSummary);
         body.Controls.Add(modelCard);
+
+        var roleCard = Card("角色与上下文");
+        roleCard.Controls.Add(roleSummary);
+        roleCard.Controls.Add(roleBudgetNotice);
+        roleCard.Controls.Add(LabTheme.Row(roleSettings));
+        body.Controls.Add(roleCard);
 
         var appearance = Card("遮罩与图片");
         appearance.Controls.Add(LabTheme.Row(showCover, chooseCover, resetCover, showQq));
@@ -1145,32 +1162,51 @@ internal sealed class PrivateCoreForm : Form
                     ModelCapabilities.Preset(current.Settings.Provider).Label) + " · " + current.Settings.Model +
                 "\r\n思考 " + ModelCapabilities.DescribeThinking(current.Settings) + " · " + current.Availability() +
                 (String.IsNullOrEmpty(current.Settings.ApiKey) ? " · 无密钥" : " · 密钥 ••••••••");
-            if (runningModelName != null) modelSummary.Text += "\r\n运行中使用「" + runningModelName + "」的启动快照，修改下次启动生效";
+            if (runningModel) modelSummary.Text += "\r\n当前配置对下一次模型请求生效。";
+            roleSummary.Text = current == null ? "尚未选择当前配置。" :
+                current.Name + " · " + (current.Settings.UsesIce(IceAccess.IsUnlocked(folder)) ? "冰上模式" : "自定义模式") +
+                " · 近期上下文 " + ModelReplyContext.DisplayTurns(current.Settings.ContextTurns);
         }
-        catch (Exception) { modelSummary.Text = "模型配置无法解密或读取。请检查「模型与密钥」。"; }
+        catch (Exception)
+        {
+            modelSummary.Text = "模型配置无法解密或读取。请检查「模型与密钥」。";
+            roleSummary.Text = "角色配置暂不可读。";
+        }
     }
 
-    private void ClearContext()
+    private void ChangeModelContext(PrivateModelProfile profile, bool newThread)
     {
         if (run != null || enrollment != null || connecting)
-        {
-            MessageBox.Show(this, "请先停止回复或核验，再清空聊天上下文。", "清空上下文");
-            return;
-        }
-        if (MessageBox.Show(this, "清空此私聊的模型上下文？收发状态和核验绑定会保留。", "清空上下文",
-            MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
-        try
-        {
-            using (var store = new PrivateStore(folder)) store.ClearModelContext();
-            status.Text = "已清空模型上下文。";
-        }
-        catch (Exception ex) { status.Text = "清空失败 · " + Experiment.Failure(ex); }
+            throw new InvalidOperationException("请先停止回复或核验。");
+        if (manualModeSelected && confirmedManual == null)
+            throw new InvalidOperationException("请先选择要处理上下文的 QQ 私聊。");
+        using var store = new PrivateStore(confirmedManual?.JournalFolder(folder) ?? folder);
+        var scope = RolePrompt.ScopeFor(profile, IceAccess.IsUnlocked(folder));
+        if (newThread) store.NewModelContext(scope);
+        else store.ClearModelContext(store.CurrentContextKey(scope));
+    }
+
+    private string DescribeMemoryForDeveloper() => lastModelContext == null ? "暂无模型请求。" :
+        "本次发送 " + lastModelContext.SentTurns + " 轮 · 预算省略 " + lastModelContext.BudgetOmitted + " 轮\r\n" +
+        lastModelContext.Memory;
+
+    private void UpdateModelContextReport(ModelContextReport report)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        BeginInvoke(new Action(() => {
+            lastModelContext = report;
+            roleBudgetNotice.Text = (report.BudgetOmitted > 0 ? "部分早期对话未带入。本地记录已保留。 " : "") +
+                (report.MemoryTrimmed ? "请求空间有限，部分记忆未带入。 " : "");
+            roleBudgetNotice.Visible = roleBudgetNotice.Text.Length > 0;
+            developer.RefreshSnapshot();
+        }));
     }
     private void UpdateButtons()
     {
         var idle = run == null && enrollment == null && !connecting;
-        mechanical.Enabled = bind.Enabled = start.Enabled = attested.Enabled = clearContext.Enabled = mode.Enabled = idle;
+        mechanical.Enabled = bind.Enabled = start.Enabled = attested.Enabled = mode.Enabled = idle;
         configure.Enabled = !connecting && enrollment == null;
+        roleSettings.Enabled = configure.Enabled;
         foreach (var field in fields) field.Enabled = idle;
         connectQq.Enabled = prepareQq.Enabled = idle;
         findQq.Enabled = manualConnect.Enabled = pickQq.Enabled = sideQq.Enabled = idle;
@@ -1313,16 +1349,13 @@ internal sealed class PrivateCoreForm : Form
             return;
         }
         var useModel = mode.SelectedIndex == 1;
-        PrivateModelProfile selected = null;
-        PrivateModelSettings snapshot = null;
         if (useModel)
         {
             try
             {
-                selected = ModelCatalogFile.Load(folder).Active;
+                var selected = ModelCatalogFile.Load(folder).Active;
                 if (selected == null) throw new ModelReplyException("profile", "请先在「模型与密钥」中设为当前配置");
-                snapshot = selected.Settings.Copy();
-                snapshot.Validate();
+                selected.Settings.Validate();
             }
             catch (Exception ex) { SetConnection("模型配置待检查", ModelConfigForm.DisplayError(ex)); return; }
         }
@@ -1351,7 +1384,7 @@ internal sealed class PrivateCoreForm : Form
             liveProof = connected;
             liveManual = manual;
             run = active;
-             runningModelName = selected == null ? null : selected.Name;
+            runningModel = useModel;
             RefreshModelSummary();
             pause.Text = "暂停";
             SetConnection("已就绪", "正在重新建立消息基线…");
@@ -1361,7 +1394,7 @@ internal sealed class PrivateCoreForm : Form
                 using var locator = new RetainedRendererLocator(target);
                 active.Token.ThrowIfCancellationRequested();
                 ShowCompatibility(target, launchInfo);
-                var ending = await Task.Run(() => Watch(connected, manual, snapshot, active, locator));
+                var ending = await Task.Run(() => Watch(connected, manual, useModel, active, locator));
                 if (manual != null && (ending.Item1 == "暂停（需重新选择）" || ending.Item1 == "聊天对象已变化"))
                 {
                     confirmedManual = null;
@@ -1389,7 +1422,7 @@ internal sealed class PrivateCoreForm : Form
                 run = null;
                 liveProof = null;
                 liveManual = null;
-                runningModelName = null;
+                runningModel = false;
                 RefreshModelSummary();
                 Finished();
             }
@@ -1400,7 +1433,7 @@ internal sealed class PrivateCoreForm : Form
             if (manual == null && !closePending && !IsDisposed) await ArrangeQq("restore");
         }
     }
-    private Tuple<string, string> Watch(PrivateBindingProof connected, ManualPrivateRoute manual, PrivateModelSettings snapshot,
+    private Tuple<string, string> Watch(PrivateBindingProof connected, ManualPrivateRoute manual, bool useModel,
         PrivateRunControl active, RetainedRendererLocator locator)
     {
         using (var store = new PrivateStore(manual == null ? folder : manual.JournalFolder(folder)))
@@ -1409,12 +1442,13 @@ internal sealed class PrivateCoreForm : Form
             if (manual == null && (proof == null || proof.RouteStamp() != connected.RouteStamp()))
                 throw new PrivateRouteLostException("连接后核验记录已变更，请重新连接原私聊");
             Func<string, string> summary = head => Summary(store, head, manual != null);
-            using (var modelReply = snapshot != null ? new HttpPrivateReply(snapshot,
-                () => store.State.ModelTurns, Log) : null)
             using (var transport = manual == null ? new QqPrivateTransport(proof, active.Token.ThrowIfCancellationRequested, Log, capture: capture, rendererLocator: locator) :
                 new QqPrivateTransport(manual, active.Token.ThrowIfCancellationRequested, Log, capture, locator))
             {
-                IPrivateReplyProvider reply = modelReply == null ? (IPrivateReplyProvider)new FixedPrivateReply(item => "已收到，谢谢。") : modelReply;
+                IPrivateReplyProvider reply = useModel
+                    ? new ConfiguredPrivateReply(() => ModelCatalogFile.Load(folder).Active, store, Log,
+                        iceUnlocked: () => IceAccess.IsUnlocked(folder), report: UpdateModelContextReport)
+                    : new FixedPrivateReply(item => "已收到，谢谢。");
                 var core = new PrivateReplyCore(store, transport, reply, active, acceptIncoming, Log,
                     progress: text => Report(text), manualRoute: manual?.Stamp);
                 core.Start(proof?.BotQq, proof?.PeerQq);

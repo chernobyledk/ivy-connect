@@ -8,9 +8,6 @@ using System.Windows.Forms;
 
 internal sealed class ModelConfigForm : Form
 {
-    internal const string ExampleName = "冰上Ivy";
-    internal const string ExampleRole = "你扮演虚构角色冰上Ivy，一名十六岁的女高中生。\r\n性格自然、友善，有自己的想法。\r\n使用轻松、简洁的中文进行日常聊天，根据对方的话题自然回应。";
-
     private readonly string folder;
     private readonly Action<string> log;
     private readonly Label result = new Label { Dock = DockStyle.Fill, Padding = new Padding(8),
@@ -27,13 +24,13 @@ internal sealed class ModelConfigForm : Form
     private readonly TextBox name = new TextBox { MaxLength = 60 }, endpoint = new TextBox(), model = new TextBox(),
         key = new TextBox { UseSystemPasswordChar = true, MaxLength = 512, Width = 270 },
         proxy = new TextBox { MaxLength = 256 }, proxyUser = new TextBox { UseSystemPasswordChar = true, MaxLength = 128, Width = 142 },
-        proxyPassword = new TextBox { UseSystemPasswordChar = true, MaxLength = 512, Width = 142 },
-        roleName = new TextBox { MaxLength = 60 }, role = new TextBox { Multiline = true, MaxLength = 1200, ScrollBars = ScrollBars.Vertical };
+        proxyPassword = new TextBox { UseSystemPasswordChar = true, MaxLength = 512, Width = 142 };
     private readonly CheckBox removeKey = new CheckBox { Text = "清除密钥", AutoSize = true };
     private readonly CheckBox removeProxyAuth = new CheckBox { Text = "清除认证", AutoSize = true };
     private readonly NumericUpDown timeout = new NumericUpDown { Minimum = 1, Maximum = 120 };
-    private readonly NumericUpDown turns = new NumericUpDown { Minimum = 0, Maximum = 8 };
     private readonly NumericUpDown output = new NumericUpDown { Minimum = 0, Maximum = 32768, Width = 85 };
+    private readonly NumericUpDown contextWindow = new NumericUpDown { Minimum = 0, Maximum = 2000000, Width = 105,
+        AccessibleName = "模型上下文窗口 Token" };
     private readonly FlowLayoutPanel actions = new FlowLayoutPanel(), profileActions = new FlowLayoutPanel();
     private readonly Button deleteProfile;
     private readonly TabControl pages = new TabControl { Dock = DockStyle.Fill };
@@ -69,7 +66,7 @@ internal sealed class ModelConfigForm : Form
         return button;
     }
 
-    internal ModelConfigForm(string folder, Action<string> log, string runningName = null)
+    internal ModelConfigForm(string folder, Action<string> log)
     {
         this.folder = folder;
         this.log = log;
@@ -80,8 +77,7 @@ internal sealed class ModelConfigForm : Form
         MinimumSize = new Size(650, 435); if (!SystemInformation.HighContrast) { BackColor = LabTheme.Surface; ForeColor = LabTheme.Ink; }
         StartPosition = FormStartPosition.CenterParent;
         var hint = new Label { Dock = DockStyle.Top, Height = 31, Padding = new Padding(10, 5, 10, 0),
-            AutoEllipsis = true, UseMnemonic = false, Text = runningName == null ? "保存后，回复会在下次启动时采用当前配置。" :
-                "本次运行使用「" + runningName + "」的启动快照。修改将在下次启动时生效。" };
+            AutoEllipsis = true, UseMnemonic = false, Text = "已保存的当前配置对下一次模型请求生效。" };
         provider.Items.AddRange(ModelCapabilities.Presets);
         network.Items.AddRange(new[] { "跟随系统（默认）", "直接连接", "自定义 HTTP 代理" });
         network.Width = 190;
@@ -128,13 +124,7 @@ internal sealed class ModelConfigForm : Form
         AddRow("思考强度", effort);
         AddRow("请求超时", Line(timeout, new Label { Text = "秒", AutoSize = true }));
         AddRow("输出上限", Line(output, new Label { Text = "Token（0 使用默认上限）", AutoSize = true }), 57);
-        AddPage("角色与上下文");
-        AddRow("上下文", Line(turns, new Label { Text = "轮（0 为停用）", AutoSize = true }));
-        AddRow("角色名称", roleName);
-        AddRow("角色设定", role, 96);
-        AddRow("角色操作", Line(ButtonFor("填入示例", FillExample),
-            ButtonFor("清空角色", () => { roleName.Clear(); role.Clear(); })), 54);
-
+        AddRow("模型窗口", Line(contextWindow, new Label { Text = "Token（0 使用本机保守估算）", AutoSize = true }), 57);
         actions.Dock = DockStyle.Bottom;
         actions.AutoSize = true;
         var save = ButtonFor("加密保存", Save);
@@ -187,11 +177,11 @@ internal sealed class ModelConfigForm : Form
                 populating = false;
             }
         };
-        foreach (var input in new[] { name, endpoint, model, key, proxy, proxyUser, proxyPassword, roleName, role })
+        foreach (var input in new[] { name, endpoint, model, key, proxy, proxyUser, proxyPassword })
             input.TextChanged += (_, _) => UpdateProfileLabels();
         foreach (var input in new[] { provider, protocol, thinking, effort, network })
             input.SelectedIndexChanged += (_, _) => UpdateProfileLabels();
-        foreach (var input in new[] { timeout, turns, output })
+        foreach (var input in new[] { timeout, output, contextWindow })
             input.ValueChanged += (_, _) => UpdateProfileLabels();
         removeKey.CheckedChanged += (_, _) => UpdateProfileLabels();
         removeProxyAuth.CheckedChanged += (_, _) => UpdateProfileLabels();
@@ -259,11 +249,9 @@ internal sealed class ModelConfigForm : Form
         model.Text = values.Model;
         key.Clear();
         removeKey.Checked = false;
-        roleName.Text = values.RoleName;
-        role.Text = values.RolePrompt;
         timeout.Value = Math.Max(1, Math.Min(120, values.TimeoutSeconds));
-        turns.Value = Math.Max(0, Math.Min(8, values.ContextTurns));
         output.Value = Math.Max(0, Math.Min(32768, values.OutputTokens));
+        contextWindow.Value = Math.Max(0, Math.Min(2000000, values.ContextWindowTokens));
         network.SelectedIndex = values.Network == ModelNetwork.Proxy ? 2 : values.Network == ModelNetwork.Direct ? 1 : 0;
         proxy.Text = values.ProxyAddress;
         proxyUser.Clear();
@@ -398,10 +386,20 @@ internal sealed class ModelConfigForm : Form
         var apiKey = key.Text.Trim();
         if (apiKey.Length == 0 && editing != null && ModelCapabilities.SameOrigin(editing.Settings.Endpoint, address))
             apiKey = editing.Settings.ApiKey;
-        var draft = new PrivateModelSettings { Provider = Provider, Endpoint = address, Protocol = Protocol, Network = Network,
-            Model = model.Text.Trim(), ApiKey = removeKey.Checked ? "" : apiKey, RoleName = roleName.Text.Trim(), RolePrompt = role.Text.Trim(),
-            TimeoutSeconds = (int)timeout.Value, ContextTurns = (int)turns.Value, OutputTokens = (int)output.Value,
-            ThinkingMode = Selected(thinking), ThinkingEffort = Selected(effort), ProxyAddress = proxy.Text.Trim() };
+        var draft = editing?.Settings.Copy() ?? new PrivateModelSettings();
+        draft.Provider = Provider;
+        draft.Endpoint = address;
+        draft.Protocol = Protocol;
+        draft.Network = Network;
+        draft.Model = model.Text.Trim();
+        draft.ApiKey = removeKey.Checked ? "" : apiKey;
+        draft.TimeoutSeconds = (int)timeout.Value;
+        draft.OutputTokens = (int)output.Value;
+        draft.ContextWindowTokens = (int)contextWindow.Value;
+        draft.ThinkingMode = Selected(thinking);
+        draft.ThinkingEffort = Selected(effort);
+        draft.ProxyAddress = proxy.Text.Trim();
+        draft.ProxyUser = draft.ProxyPassword = "";
         if (removeProxyAuth.Checked) return draft;
         var prior = editing != null && ModelNetwork.SameProxy(editing.Settings.ProxyAddress, draft.ProxyAddress) ? editing.Settings : null;
         draft.ProxyUser = String.IsNullOrEmpty(proxyUser.Text) && prior != null ? prior.ProxyUser : proxyUser.Text;
@@ -429,7 +427,7 @@ internal sealed class ModelConfigForm : Form
             catalog.Put(value);
             ModelCatalogFile.Save(folder, catalog);
             RefreshList(value);
-            result.Text = catalog.ActiveId == value.Id ? "已加密保存。下次开始回复时使用此配置。" :
+            result.Text = catalog.ActiveId == value.Id ? "已加密保存。下一次模型请求将使用此配置。" :
                 "已加密保存。如需使用，点击「设为当前」。";
         }
         catch (Exception error) { ReloadCatalogAfterError(error); }
@@ -445,7 +443,7 @@ internal sealed class ModelConfigForm : Form
             catalog.Select(editing.Id);
             ModelCatalogFile.Save(folder, catalog);
             UpdateProfileLabels();
-            result.Text = "已设为当前配置。下次开始回复时使用这套设置。";
+            result.Text = "已设为当前配置。下一次模型请求将使用这套设置。";
         }
         catch (Exception error) { ReloadCatalogAfterError(error); }
     }
@@ -475,7 +473,7 @@ internal sealed class ModelConfigForm : Form
     private void Remove()
     {
         if (editing == null || editing.Id == catalog.Default?.Id) return;
-        if (MessageBox.Show(this, "删除所选配置及其中的密钥？运行中的会话保留启动快照，删除当前配置后需手动选一套再启动。",
+        if (MessageBox.Show(this, "删除所选配置及其中的密钥和自定义角色资料？删除运行中的配置会阻止下一次模型请求。",
             "删除配置", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         try
         {
@@ -510,16 +508,6 @@ internal sealed class ModelConfigForm : Form
             populating = false;
             UpdateAddress();
         }
-    }
-
-    private void FillExample()
-    {
-        if ((!String.IsNullOrWhiteSpace(roleName.Text) || !String.IsNullOrWhiteSpace(role.Text)) &&
-            MessageBox.Show(this, "用「冰上Ivy」示例替换编辑区里的角色设定？已有聊天上下文会保留。",
-                "填入示例", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        roleName.Text = ExampleName;
-        role.Text = ExampleRole;
-        result.Text = "已填入可编辑示例。保存后对下次启动生效。可主动清空聊天上下文。";
     }
 
     private async Task Check(string operation)
@@ -606,7 +594,7 @@ internal sealed class ModelConfigForm : Form
         return a.Provider == b.Provider && a.Endpoint == b.Endpoint && a.Model == b.Model && a.ApiKey == b.ApiKey &&
             a.ThinkingMode == b.ThinkingMode && a.ThinkingEffort == b.ThinkingEffort && a.RoleName == b.RoleName &&
             a.RolePrompt == b.RolePrompt && a.TimeoutSeconds == b.TimeoutSeconds && a.ContextTurns == b.ContextTurns &&
-            a.Protocol == b.Protocol && a.OutputTokens == b.OutputTokens && a.Network == b.Network &&
+            a.Protocol == b.Protocol && a.OutputTokens == b.OutputTokens && a.ContextWindowTokens == b.ContextWindowTokens && a.Network == b.Network &&
             a.ProxyAddress == b.ProxyAddress && a.ProxyUser == b.ProxyUser && a.ProxyPassword == b.ProxyPassword;
     }
 

@@ -109,7 +109,16 @@ internal static class ModelCatalogFile
                     catalog.Profiles.Select(profile => profile.Id).Distinct().Count() != catalog.Profiles.Length ||
                     (!String.IsNullOrEmpty(catalog.ActiveId) && catalog.Active == null))
                     throw new InvalidDataException("模型配置库结构有误");
-                if (catalog.EnsureDefault()) ModelSettingsFile.WriteEncrypted(path, Codec, catalog);
+                var changed = catalog.EnsureDefault();
+                if (!IceAccess.IsUnlocked(folder))
+                {
+                    foreach (var profile in catalog.Profiles.Where(value => value.Settings.RoleMode != "custom"))
+                    {
+                        profile.Settings.RoleMode = "custom";
+                        changed = true;
+                    }
+                }
+                if (changed) ModelSettingsFile.WriteEncrypted(path, Codec, catalog);
                 return catalog;
             }
             var legacyPath = Path.Combine(folder, LegacyFileName);

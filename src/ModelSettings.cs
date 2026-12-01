@@ -18,8 +18,21 @@ public sealed class PrivateModelSettings
     public string Protocol = ModelCapabilities.Chat, Network = ModelNetwork.System;
     public string ProxyAddress = "", ProxyUser = "", ProxyPassword = "";
     public int OutputTokens;
+    public string RoleMode = "custom";
+    public PrivateRoleDocument Skill, OriginalMemory, AddedMemory;
+    public bool FullMemory;
+    public int ContextWindowTokens;
 
-    internal PrivateModelSettings Copy() { return (PrivateModelSettings)MemberwiseClone(); }
+    internal bool UsesIce(bool unlocked) => unlocked && RoleMode == "ice";
+
+    internal PrivateModelSettings Copy()
+    {
+        var copy = (PrivateModelSettings)MemberwiseClone();
+        copy.Skill = Skill?.Copy();
+        copy.OriginalMemory = OriginalMemory?.Copy();
+        copy.AddedMemory = AddedMemory?.Copy();
+        return copy;
+    }
 
     internal Uri Validate(bool requireKey = true, bool requireModel = true)
     {
@@ -28,9 +41,10 @@ public sealed class PrivateModelSettings
             throw new ModelReplyException("model", "模型名称为空或包含不支持的字符");
         if ((requireKey || !String.IsNullOrEmpty(ApiKey)) && !Regex.IsMatch(ApiKey ?? "", @"^[\x21-\x7E]{1,512}$"))
             throw new ModelReplyException("key", "请在本机填写 API 密钥。密钥不得包含空白字符");
-        if (TimeoutSeconds < 1 || TimeoutSeconds > 120 || ContextTurns < 0 || ContextTurns > 8 || OutputTokens < 0 || OutputTokens > 32768 ||
-            (RolePrompt ?? "").Length > 1200 || (RoleName ?? "").Length > 60)
-            throw new ModelReplyException("limits", "请检查超时、输出长度、上下文轮数或角色长度");
+        if (TimeoutSeconds < 1 || TimeoutSeconds > 120 || ContextTurns < -1 || ContextTurns > 50 || OutputTokens < 0 || OutputTokens > 32768 ||
+            (ContextWindowTokens != 0 && (ContextWindowTokens < 512 || ContextWindowTokens > 2000000)) ||
+            (RoleName ?? "").Length > 60)
+            throw new ModelReplyException("limits", "请检查超时、输出长度、上下文轮数、模型窗口容量或角色名称");
         ModelNetwork.Validate(this);
         if (requireModel)
         {

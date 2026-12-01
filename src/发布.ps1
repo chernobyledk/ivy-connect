@@ -19,6 +19,6 @@ foreach ($file in @($entry, (Join-Path $Destination 'coreclr.dll'), (Join-Path $
     (Join-Path $Destination 'ThirdPartyNotices.dotnet.txt'), (Join-Path $Destination 'THIRD_PARTY_NOTICES.md'))) {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "发布结果缺少 $([IO.Path]::GetFileName($file))" }
 }
-if ((Get-Item -LiteralPath $entry).VersionInfo.ProductVersion -ne '1.1.0') {
+if ((Get-Item -LiteralPath $entry).VersionInfo.ProductVersion -ne '1.3.0') {
     throw '正式发布入口的版本不符。'
 }

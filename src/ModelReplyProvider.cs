@@ -22,19 +22,22 @@ internal sealed class ModelReplyException : InvalidOperationException
 
 internal static class ModelReplyContext
 {
+    internal const int BodyLimit = 512 * 1024;
+    internal static string DisplayTurns(int turns) => turns == -1 ? "不设轮数上限" : turns == 0 ? "停用" : turns + " 轮";
+
+    // UTF-8 bytes plus message framing is a conservative estimate, not a tokenizer.
+    internal static int Cost(string text) =>
+        String.IsNullOrWhiteSpace(text) ? 0 : Encoding.UTF8.GetByteCount(text) + 16;
+
+    internal static int InputBudget(PrivateModelSettings settings, Uri endpoint) =>
+        Math.Min(80000, (settings.ContextWindowTokens == 0 ? 16384 : settings.ContextWindowTokens)
+            - ModelWire.OutputBudget(settings, endpoint) - 256);
+
     internal static IEnumerable<PrivateModelTurn> Recent(IEnumerable<PrivateModelTurn> turns, int limit)
     {
-        int length = 0;
-        var recent = new List<PrivateModelTurn>();
-        foreach (var turn in turns.Reverse().Take(Math.Min(8, limit)))
-        {
-            if (turn == null || String.IsNullOrWhiteSpace(turn.User) || String.IsNullOrWhiteSpace(turn.Assistant)) break;
-            length += turn.User.Length + turn.Assistant.Length;
-            if (length > 6000) break;
-            recent.Add(turn);
-        }
-        recent.Reverse();
-        return recent;
+        var complete = turns.Where(turn => turn != null && !String.IsNullOrWhiteSpace(turn.User) &&
+            !String.IsNullOrWhiteSpace(turn.Assistant));
+        return limit == -1 ? complete : complete.TakeLast(limit);
     }
 }
 
@@ -46,13 +49,23 @@ internal sealed class ModelMessage
 
 internal static class ModelWire
 {
+    internal static int OutputBudget(PrivateModelSettings settings, Uri endpoint)
+    {
+        if (settings.OutputTokens != 0) return settings.OutputTokens;
+        if (settings.Protocol == ModelCapabilities.Responses) return 4096;
+        var options = ModelCapabilities.Thinking(settings, endpoint);
+        if (settings.Provider == PrivateModelSettings.OpenAi) return 1200;
+        return (settings.Provider == PrivateModelSettings.DeepSeek && (options.Switch == null || settings.ThinkingMode == "disabled")) ||
+            settings.Provider == PrivateModelSettings.Compatible ? 700 : 4096;
+    }
+
     internal static Dictionary<string, object> Request(PrivateModelSettings settings, Uri endpoint, IEnumerable<ModelMessage> messages)
     {
         var body = new Dictionary<string, object> { { "model", settings.Model }, { "stream", false } };
         if (settings.Protocol == ModelCapabilities.Responses)
         {
             body["store"] = false;
-            body["max_output_tokens"] = settings.OutputTokens == 0 ? 4096 : settings.OutputTokens;
+            body["max_output_tokens"] = OutputBudget(settings, endpoint);
             body["input"] = messages.Select(message => new {
                 type = "message", role = message.Role,
                 content = new[] { new { type = message.Role == "assistant" ? "output_text" : "input_text", text = message.Text } }
@@ -61,11 +74,7 @@ internal static class ModelWire
         else
         {
             var preset = ModelCapabilities.Preset(settings.Provider);
-            var options = ModelCapabilities.Thinking(settings, endpoint);
-            int standard = settings.Provider == PrivateModelSettings.OpenAi ? 1200 :
-                (settings.Provider == PrivateModelSettings.DeepSeek && (options.Switch == null || settings.ThinkingMode == "disabled")) ||
-                settings.Provider == PrivateModelSettings.Compatible ? 700 : 4096;
-            body[preset.Budget] = settings.OutputTokens == 0 ? standard : settings.OutputTokens;
+            body[preset.Budget] = OutputBudget(settings, endpoint);
             if (settings.Provider == ModelCapabilities.MiniMax &&
                 (settings.Model == "MiniMax-M3" || settings.Model == "MiniMax-M3.1-Flash")) body["reasoning_split"] = true;
             if (settings.Provider == PrivateModelSettings.OpenAi) body["store"] = false;
@@ -213,6 +222,8 @@ internal static class ModelWire
         if (status == 403) return new ModelReplyException("permission", "服务拒绝访问，请检查权限、区域或账号资格" + suffix);
         if (code == "model_not_found" || code == "ModelNotFound" || code == "InvalidEndpointOrModel.NotFound")
             return new ModelReplyException("model-not-found", "服务未找到模型或当前账号无权使用它" + suffix);
+        if (code == "context_length_exceeded" || code == "context_window_exceeded" || code == "max_context_length_exceeded")
+            return new ModelReplyException("context-budget", "模型服务拒绝了当前上下文长度。请按实际支持容量设置模型窗口，或降低历史轮数及输出上限" + suffix);
         if (status == 402 || code == "insufficient_quota" || code == "insufficient_balance" ||
             code == "Arrearage" || (settings.Provider == ModelCapabilities.MiniMax &&
                 Verbatim(Map(Field(packet, "base_resp")), "status_code") == "1008"))
@@ -229,6 +240,40 @@ internal static class ModelWire
     }
 }
 
+internal sealed class ConfiguredPrivateReply : IPrivateReplyProvider
+{
+    private readonly Func<PrivateModelProfile> activeProfile;
+    private readonly PrivateStore store;
+    private readonly Action<string> log;
+    private readonly Func<HttpMessageHandler> handler;
+    private readonly Func<bool> iceUnlocked;
+    private readonly Action<ModelContextReport> report;
+
+    internal ConfiguredPrivateReply(Func<PrivateModelProfile> activeProfile, PrivateStore store, Action<string> log,
+        Func<HttpMessageHandler> handler = null, Func<bool> iceUnlocked = null, Action<ModelContextReport> report = null)
+    {
+        this.activeProfile = activeProfile;
+        this.store = store;
+        this.log = log;
+        this.handler = handler;
+        this.iceUnlocked = iceUnlocked ?? (() => false);
+        this.report = report;
+    }
+
+    public async Task<ReplyDraft> GenerateAsync(PrivateEvent incoming, CancellationToken cancellation)
+    {
+        var profile = activeProfile() ??
+            throw new ModelReplyException("profile", "请先在「模型与密钥」中设为当前配置。");
+        var unlocked = iceUnlocked();
+        var key = store.CurrentContextKey(RolePrompt.ScopeFor(profile, unlocked));
+        var history = store.ModelContext(key);
+        using var model = new HttpPrivateReply(profile.Settings, () => history, log, handler: handler?.Invoke());
+        return await model.GenerateAsync(incoming, cancellation, profile, unlocked, key, report).ConfigureAwait(false);
+    }
+}
+
+internal sealed record ModelContextReport(int SentTurns, int BudgetOmitted, bool MemoryTrimmed, string Memory);
+
 internal sealed class HttpPrivateReply : IPrivateReplyProvider, IDisposable
 {
     private readonly HttpClient client;
@@ -237,32 +282,56 @@ internal sealed class HttpPrivateReply : IPrivateReplyProvider, IDisposable
     private readonly Func<PrivateModelTurn[]> context;
     private readonly Action<string> log;
 
-    internal HttpPrivateReply(PrivateModelSettings settings, Func<PrivateModelTurn[]> context, Action<string> log, bool listOnly = false)
+    internal HttpPrivateReply(PrivateModelSettings settings, Func<PrivateModelTurn[]> context, Action<string> log, bool listOnly = false,
+        HttpMessageHandler handler = null)
     {
         this.settings = settings.Copy();
         this.context = context;
         this.log = log;
         endpoint = this.settings.Validate(true, !listOnly);
-        client = new HttpClient(ModelNetwork.Handler(this.settings)) {
+        client = new HttpClient(handler ?? ModelNetwork.Handler(this.settings)) {
             Timeout = Timeout.InfiniteTimeSpan, MaxResponseContentBufferSize = 1048576
         };
     }
 
-    public async Task<ReplyDraft> GenerateAsync(PrivateEvent incoming, CancellationToken cancellation)
+    public Task<ReplyDraft> GenerateAsync(PrivateEvent incoming, CancellationToken cancellation) =>
+        GenerateAsync(incoming, cancellation, null, false, null, null);
+
+    internal async Task<ReplyDraft> GenerateAsync(PrivateEvent incoming, CancellationToken cancellation,
+        PrivateModelProfile profile, bool unlocked, string key, Action<ModelContextReport> report)
     {
         if (incoming == null || String.IsNullOrWhiteSpace(incoming.Body) || incoming.Body.Length > 2000)
             throw new ModelReplyException("input", "来信文本为空或超出 2000 字，已暂停该回复");
-        var messages = new List<ModelMessage>();
-        if (!String.IsNullOrWhiteSpace(settings.RolePrompt))
-            messages.Add(new ModelMessage("system", settings.RolePrompt));
-        foreach (var turn in ModelReplyContext.Recent(context() ?? new PrivateModelTurn[0], settings.ContextTurns))
+        var turns = settings.ContextTurns;
+        var history = ModelReplyContext.Recent(context() ?? Array.Empty<PrivateModelTurn>(), turns).ToArray();
+        var budget = ModelReplyContext.InputBudget(settings, endpoint);
+        var role = profile == null ? null : RolePrompt.For(profile, unlocked, incoming.Body, history.TakeLast(2).ToArray(), budget);
+        var prompt = role == null ? settings.RolePrompt : role.SystemText;
+        var remaining = budget - ModelReplyContext.Cost(incoming.Body) - ModelReplyContext.Cost(prompt);
+        if (remaining < 0)
+            throw new ModelReplyException("context-budget", "当前消息和角色资料超出请求预算。请核对模型窗口与输出上限。");
+        int first = history.Length;
+        while (first > 0)
         {
+            var pair = history[first - 1];
+            var length = ModelReplyContext.Cost(pair.User) + ModelReplyContext.Cost(pair.Assistant);
+            if (length > remaining) break;
+            remaining -= length;
+            first--;
+        }
+        var messages = new List<ModelMessage>();
+        if (!String.IsNullOrWhiteSpace(prompt))
+            messages.Add(new ModelMessage("system", prompt));
+        for (int i = first; i < history.Length; i++)
+        {
+            var turn = history[i];
             messages.Add(new ModelMessage("user", turn.User));
             messages.Add(new ModelMessage("assistant", turn.Assistant));
         }
         messages.Add(new ModelMessage("user", incoming.Body));
+        report?.Invoke(new ModelContextReport(history.Length - first, first, role?.MemoryTrimmed == true, role?.MemoryReport ?? ""));
         var answer = await Complete(messages, incoming.LocalId, cancellation).ConfigureAwait(false);
-        return new ReplyDraft(answer, null, settings.ContextTurns);
+        return new ReplyDraft(answer, null, turns, key);
     }
 
     internal Task<string> TestAsync(CancellationToken cancellation)
@@ -307,6 +376,8 @@ internal sealed class HttpPrivateReply : IPrivateReplyProvider, IDisposable
         try
         {
             var body = ModelWire.Encode(ModelWire.Request(settings, endpoint, messages));
+            if (Encoding.UTF8.GetByteCount(body) > ModelReplyContext.BodyLimit)
+                throw new ModelReplyException("context-budget", "请求超出本机发送大小限制。请缩短资料或减少历史轮数。");
             var packet = await Send(HttpMethod.Post, endpoint, body, cancellation).ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
             var answer = ModelWire.Answer(packet, settings);

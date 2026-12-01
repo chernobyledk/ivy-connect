@@ -11,6 +11,7 @@ internal sealed class DeveloperPanel : Panel
     private readonly Label notice = new Label { AutoSize = true, UseMnemonic = false };
     private readonly TextBox detail = ReadOnlyText("脱敏运行诊断");
     private readonly TextBox connectionDetail = ReadOnlyText("QQ 窗口和进程");
+    private readonly TextBox memoryDetail = ReadOnlyText("记忆检索结果");
     private readonly FlowLayoutPanel windowCommands = LabTheme.Row();
     private readonly FlowLayoutPanel messageCommands = LabTheme.Row();
     private readonly FlowLayoutPanel dataCommands = LabTheme.Row();
@@ -18,15 +19,17 @@ internal sealed class DeveloperPanel : Panel
     private readonly TabControl unlocked = new TabControl { Dock = DockStyle.Fill, Visible = false };
     private readonly Func<string> summary;
     private readonly Func<string> connection;
+    private readonly Func<string> memory;
     private readonly Func<bool> defaultMode;
     private readonly CheckBox fallback = new CheckBox { AutoSize = true, Text = "本次允许使用 QQ 原启动方式" };
     internal bool IsUnlocked { get; private set; }
 
     internal DeveloperPanel(Func<string> summary, string folder, Func<bool> defaultMode,
-        Func<bool, bool> changeMode, Action prepareQq, Func<string> connection = null)
+        Func<bool, bool> changeMode, Action prepareQq, Func<string> connection = null, Func<string> memory = null)
     {
         this.summary = summary;
         this.connection = connection ?? (() => "暂无已连接窗口。");
+        this.memory = memory ?? (() => "暂无模型请求。");
         this.defaultMode = defaultMode;
         Dock = DockStyle.Fill;
         Padding = new Padding(9);
@@ -75,7 +78,9 @@ internal sealed class DeveloperPanel : Panel
             if (!changeMode(fallback.Checked)) notice.Text = "请先停止当前连接或回复，再切换启动方式";
             fallback.Checked = defaultMode();
         };
-        unlocked.TabPages.AddRange(new[] { windows, messages, diagnostics, locations, startup });
+        var memories = new TabPage("记忆检索");
+        memories.Controls.Add(memoryDetail);
+        unlocked.TabPages.AddRange(new[] { windows, messages, diagnostics, locations, startup, memories });
         unlocked.SelectedIndexChanged += (_, _) => RefreshSnapshot();
         locked = LabTheme.Row(new Label { Text = "输入口令查看技术信息", AutoSize = true }, pin,
             Button("解锁", () => TryUnlock(pin.Text)));
@@ -166,6 +171,7 @@ internal sealed class DeveloperPanel : Panel
         pin.Clear();
         detail.Clear();
         connectionDetail.Clear();
+        memoryDetail.Clear();
     }
 
     internal void RefreshSnapshot()
@@ -175,6 +181,8 @@ internal sealed class DeveloperPanel : Panel
             UpdateText(connectionDetail, connection());
         if (unlocked.SelectedIndex == 2)
             UpdateText(detail, summary());
+        if (unlocked.SelectedIndex == 5)
+            UpdateText(memoryDetail, memory());
     }
 
     private static void UpdateText(TextBox box, string text)

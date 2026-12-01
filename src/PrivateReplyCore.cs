@@ -31,11 +31,13 @@ internal sealed class ReplyDraft
 {
     internal readonly string Text, RecoveryTag;
     internal readonly int ModelContextLimit;
-    internal ReplyDraft(string text, string recoveryTag, int modelContextLimit = 0)
+    internal readonly string ModelContextKey;
+    internal ReplyDraft(string text, string recoveryTag, int modelContextLimit = 0, string modelContextKey = null)
     {
         Text = text;
         RecoveryTag = recoveryTag;
         ModelContextLimit = modelContextLimit;
+        ModelContextKey = modelContextKey;
     }
 }
 
@@ -357,7 +359,7 @@ internal sealed class PrivateReplyCore
             if (item.Phase == PrivatePhase.Queued)
             {
                 generationStarted = true;
-                progress((provider is HttpPrivateReply ? "正在请求模型 · " : "正在生成固定回复 · ") + ShortId(item));
+                progress((provider is HttpPrivateReply || provider is ConfiguredPrivateReply ? "正在请求模型 · " : "正在生成固定回复 · ") + ShortId(item));
                 Timing(item, "provider-start");
                 var draft = Generate(item, revision);
                 Timing(item, "provider-end");
@@ -368,6 +370,7 @@ internal sealed class PrivateReplyCore
                 item.RecoveryTag = draft.RecoveryTag == "[local:" + item.LocalId + "]" &&
                     draft.Text.EndsWith(draft.RecoveryTag, StringComparison.Ordinal) ? draft.RecoveryTag : null;
                 item.ContextLimit = draft.ModelContextLimit;
+                item.ContextKey = draft.ModelContextKey;
                 Change(item, PrivatePhase.Generated, "reply-provider");
             }
             ReplyRow[] before = null;

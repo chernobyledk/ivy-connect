@@ -15,9 +15,9 @@
     <AssemblyTitle>Ivy connect</AssemblyTitle>
     <Product>Ivy connect</Product>
     <Description>Ivy connect 桌面 QQ 单私聊自动回复</Description>
-    <Version>1.2.0</Version>
-    <FileVersion>1.2.0.0</FileVersion>
-    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <Version>1.3.0</Version>
+    <FileVersion>1.3.0.0</FileVersion>
+    <AssemblyVersion>1.3.0.0</AssemblyVersion>
     <ApplicationIcon>assets\launcher.ico</ApplicationIcon>
     <ApplicationManifest>IvyConnect.manifest</ApplicationManifest>
     <PublishTrimmed>false</PublishTrimmed>
@@ -36,5 +36,6 @@
     <Compile Include="$(QaEntry)" Condition="'$(QaEntry)' != ''" />
     <EmbeddedResource Include="assets\launcher.ico" LogicalName="QQPrivateApp.LauncherIcon" />
     <EmbeddedResource Include="assets\cover.jpg" LogicalName="QQPrivateApp.DefaultCover" />
+    <EmbeddedResource Include="assets\ice\*.md" LogicalName="IvyConnect.Ice.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

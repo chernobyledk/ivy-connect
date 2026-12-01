@@ -66,7 +66,7 @@ internal static class LabData
     }
 
     private static readonly string[] ProtectedFiles = {
-        "model-settings.dpapi", "model-profiles.dpapi", "private-state.dpapi", "qq-cover.user.png"
+        "model-settings.dpapi", "model-profiles.dpapi", "private-state.dpapi", "qq-cover.user.png", IceAccess.FileName
     };
 
     internal static void OpenFolder(string folder)
